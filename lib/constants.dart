@@ -364,6 +364,12 @@ static const List<Color> userNameGradientColors = [
 
   /// Gap in pixels between consecutive carousel slides when swiping left and right.
   static const double speedDialSlideGap = 12.0;
+
+  // ---------------------------------------------------------------------------
+  // Voice search limits apply independently to listening and catalog lookup.
+  static const int jarvisMaxSpeechDurationSeconds = 11;
+  static const int jarvisRequestTimeoutSeconds = 10;
+
 }
 
 /// Text input formatter that enforces both first name (<= 18 chars) and

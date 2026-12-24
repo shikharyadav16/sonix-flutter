@@ -1,6 +1,6 @@
 {
-  "name": "Sonix",
-  "short_name": "Sonix",
+  "name": "Sonix Music",
+  "short_name": "Sonix Music",
   "start_url": ".",
   "display": "standalone",
   "background_color": "#0175C2",

@@ -64,7 +64,7 @@ class SonixAudioHandler extends BaseAudioHandler with SeekHandler {
     mediaItem.add(
       MediaItem(
         id: id,
-        album: album.isNotEmpty ? album : 'Sonix',
+        album: album.isNotEmpty ? album : 'Sonix Music',
         title: title,
         artist: artist,
         artUri: artwork.isNotEmpty ? Uri.tryParse(artwork) : null,

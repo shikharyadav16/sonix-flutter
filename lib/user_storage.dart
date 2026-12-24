@@ -14,11 +14,7 @@ class UserProfile {
   final int age;
   final String language;
 
-  UserProfile copyWith({
-    String? name,
-    int? age,
-    String? language,
-  }) =>
+  UserProfile copyWith({String? name, int? age, String? language}) =>
       UserProfile(
         name: name ?? this.name,
         age: age ?? this.age,
@@ -86,6 +82,58 @@ class UserStorage {
     return null;
   }
 
+  static const _keyJarvisEnabled = 'sonix_jarvis_wake_word_enabled';
+
+  static const _wakeSettings = 'sonix_wake_settings';
+  static const wakePhrases = {
+    'alexa': 'Alexa',
+    'hey_mycroft': 'Hey Mycroft',
+    'jarvis': 'Hey Jarvis',
+  };
+  static const wakeSensitivity = {
+    'high': 'High',
+    'normal': 'Balanced',
+    'low': 'Low',
+  };
+
+  static Future<(String, String)> getWakeSettings() async {
+    final prefs = await SharedPreferences.getInstance();
+    final saved = prefs.getStringList(_wakeSettings);
+    if (saved == null || saved.length != 2) return ('alexa', 'normal');
+    return (
+      wakePhrases.containsKey(saved.first) ? saved.first : 'alexa',
+      wakeSensitivity.containsKey(saved.last) ? saved.last : 'normal',
+    );
+  }
+
+  static Future<bool> saveWakeSettings(
+    String phrase,
+    String sensitivity,
+  ) async {
+    if (!wakePhrases.containsKey(phrase) ||
+        !wakeSensitivity.containsKey(sensitivity)) {
+      return false;
+    }
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.setStringList(_wakeSettings, [phrase, sensitivity]);
+  }
+
+  static Future<bool> isJarvisEnabled() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getBool(_keyJarvisEnabled) ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> saveJarvisEnabled(bool enabled) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_keyJarvisEnabled, enabled);
+    } catch (_) {}
+  }
+
   static const _keyLikedSongs = 'sonix_liked_songs';
   static const _keyHistorySongs = 'sonix_history_songs';
 
@@ -139,6 +187,33 @@ class UserStorage {
     } catch (_) {}
   }
 
+  static const _keyDownloads = 'sonix_pending_downloads';
+
+  static Future<Map<String, dynamic>> pendingDownloads() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_keyDownloads);
+    return raw == null ? {} : jsonDecode(raw) as Map<String, dynamic>;
+  }
+
+  static Future<void> saveDownloads(Map<String, dynamic> jobs) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_keyDownloads, jsonEncode(jobs));
+  }
+
+  static const _keyPlaylists = 'sonix_custom_playlists';
+
+  static Future<List<Map<String, dynamic>>> getPlaylists() async {
+    final prefs = await SharedPreferences.getInstance();
+    final data = prefs.getString(_keyPlaylists);
+    if (data == null) return [];
+    return (jsonDecode(data) as List).cast<Map<String, dynamic>>();
+  }
+
+  static Future<bool> savePlaylists(List<Map<String, dynamic>> items) async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.setString(_keyPlaylists, jsonEncode(items));
+  }
+
   static const _keyOfflineSongs = 'sonix_offline_songs';
 
   static Future<List<Map<String, dynamic>>> getOfflineSongsRaw() async {
@@ -169,21 +244,59 @@ class UserStorage {
 
   static const _keySongQuality = 'sonix_song_quality';
   static const _keyCrossfadeSeconds = 'sonix_crossfade_seconds';
-  static const _keyThemeMode = 'sonix_theme_mode';
+  static const _keyPlayerStyle = 'sonix_player_style';
 
-  static Future<String> getThemeMode() async {
+  static Future<String?> getPlayerStyle() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      return prefs.getString(_keyThemeMode) ?? AppConstants.defaultTheme;
+      return (await SharedPreferences.getInstance()).getString(_keyPlayerStyle);
     } catch (_) {
-      return AppConstants.defaultTheme;
+      return null;
     }
   }
 
-  static Future<void> saveThemeMode(String mode) async {
+  static Future<bool> savePlayerStyle(String style) async {
+    try {
+      return await (await SharedPreferences.getInstance()).setString(
+        _keyPlayerStyle,
+        style,
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static const _keyThemeMode = 'sonix_theme_mode';
+
+  static String _modeKey(String style) => '${_keyThemeMode}_$style';
+
+  static Future<String> getThemeMode({
+    String style = 'mono',
+    String fallback = AppConstants.defaultTheme,
+  }) async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_keyThemeMode, mode);
+      final mode =
+          prefs.getString(_modeKey(style)) ??
+          (style == 'mono' &&
+                  (prefs.getString(_keyPlayerStyle) == 'original' ||
+                      !prefs.containsKey(_keyPlayerStyle))
+              ? prefs.getString(_keyThemeMode)
+              : null);
+      return const ['light', 'dark', 'system'].contains(mode)
+          ? mode!
+          : fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  static Future<void> saveThemeMode(
+    String mode, {
+    String style = 'mono',
+  }) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_modeKey(style), mode);
     } catch (_) {}
   }
 
@@ -325,7 +438,9 @@ class UserStorage {
     try {
       final prefs = await SharedPreferences.getInstance();
       final list = prefs.getStringList(_keyRecentSearches) ?? [];
-      list.removeWhere((item) => item.toLowerCase() == query.trim().toLowerCase());
+      list.removeWhere(
+        (item) => item.toLowerCase() == query.trim().toLowerCase(),
+      );
       await prefs.setStringList(_keyRecentSearches, list);
     } catch (_) {}
   }
@@ -381,10 +496,20 @@ class UserStorage {
     await prefs.remove(_keyLikedSongs);
     await prefs.remove(_keyHistorySongs);
     await prefs.remove(_keyOfflineSongs);
+    await prefs.remove(_keyPlaylists);
+    await prefs.remove(_keyDownloads);
     await prefs.remove(_keyRecentSearches);
     await prefs.remove(_keySongQuality);
     await prefs.remove(_keyCrossfadeSeconds);
     await prefs.remove(_keyThemeMode);
+    for (final key in prefs.getKeys().where(
+      (k) => k.startsWith('${_keyThemeMode}_'),
+    )) {
+      await prefs.remove(key);
+    }
+    await prefs.remove(_keyPlayerStyle);
+    await prefs.remove(_keyJarvisEnabled);
+    await prefs.remove(_wakeSettings);
     await prefs.remove(_keyEqEnabled);
     await prefs.remove(_keyEqPreset);
     await prefs.remove(_keyEqBands);

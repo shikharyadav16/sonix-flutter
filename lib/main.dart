@@ -10,19 +10,33 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
-import 'package:google_fonts/google_fonts.dart';
+import 'themes/player_style.dart';
 import 'package:http/http.dart' as http;
 import 'package:just_audio/just_audio.dart';
 import 'package:audio_service/audio_service.dart';
 import 'package:palette_generator/palette_generator.dart';
 import 'package:phosphor_icons/phosphor_icons.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import 'audio_handler.dart';
 import 'constants.dart';
 import 'crossfade_player.dart';
 import 'onboarding_screen.dart';
 import 'user_storage.dart';
+import 'jarvis_service.dart';
+
+
+
+part 'themes/library.dart';
+part 'themes/now_playing.dart';
+part 'themes/player_transition.dart';
+part 'themes/editions.dart';
+part 'settings.dart';
+part 'jarvis_listening_overlay.dart';
+part 'playlists.dart';
+part 'downloads.dart';
+part 'audio_quality.dart';
+part 'search.dart';
+part 'song_options.dart';
 
 /// Two distinct playback modes.
 enum PlaybackMode { suggestions, playlist }
@@ -32,7 +46,6 @@ enum PlaybackRepeatMode { off, all, one }
 
 const _fallbackArt = AppConstants.fallbackArtworkUrl;
 const _ink = AppConstants.colorInk;
-const _surface = AppConstants.colorSurface;
 const _muted = AppConstants.colorMuted;
 
 /* -------------------------------------------------------------------------- */
@@ -102,11 +115,19 @@ List<String> _scanMusicDirectoriesInBackground(List<String> knownPaths) {
   };
   final found = <String>[];
 
-  final targetDirNames = ['Music', 'Download', 'Podcasts', 'Audiobooks', 'Recordings'];
-  final candidateRoots = [
-    '/storage/emulated/0',
-    '/sdcard',
-  ];
+  final targetDirNames = ['Music', 'Downloads', 'Download', 'Podcasts', 'Audiobooks', 'Recordings'];
+  final candidateRoots = <String>[];
+  if (!kIsWeb && Platform.isWindows) {
+    final userProfile = Platform.environment['USERPROFILE'];
+    if (userProfile != null && userProfile.isNotEmpty) {
+      candidateRoots.add(userProfile);
+    }
+  } else {
+    candidateRoots.addAll([
+      '/storage/emulated/0',
+      '/sdcard',
+    ]);
+  }
 
   final dirsToScan = <Directory>[];
   for (final root in candidateRoots) {
@@ -266,20 +287,18 @@ class Song {
         final decrypted = decryptMediaUrl(encryptedUrl);
         if (decrypted != null) {
           urls = buildQualityUrls(decrypted);
+          final best = moreInfo?['320kbps'] ?? json['320kbps'];
+          if (best == false || best == 'false' || best == '0' || best == 0) {
+            urls = urls.where((u) => u['quality'] != '320kbps').toList();
+          }
         }
       }
     }
 
-    String? streamUrl;
-    if (urls.isNotEmpty) {
-      final highest = urls.firstWhere(
-        (u) => u['quality'] == '320kbps',
-        orElse: () => urls.first,
-      );
-      streamUrl = highest['url'] as String?;
-    } else {
-      streamUrl = json['streamUrl'] as String? ?? json['audioUrl'] as String?;
-    }
+    final rawStream = json['streamUrl'] ?? json['audioUrl'];
+    final streamUrl = urls.isEmpty || '${json['id']}'.startsWith('offline_')
+        ? rawStream as String?
+        : _selectAudio(urls, rawStream);
 
     return Song(
       id: '${json['id'] ?? title}',
@@ -556,7 +575,7 @@ class Api {
       'ctx': 'web6dot0',
     });
     final response = await http.get(uri, headers: AppConstants.saavnHeaders);
-    if (response.statusCode >= 400) return [];
+    if (response.statusCode >= 400) throw Exception('Search artists failed');
     final data = jsonDecode(response.body);
     final results = (data['results'] ?? data['artists']) as List? ?? const [];
     return results
@@ -578,7 +597,7 @@ class Api {
       'ctx': 'web6dot0',
     });
     final response = await http.get(uri, headers: AppConstants.saavnHeaders);
-    if (response.statusCode >= 400) return [];
+    if (response.statusCode >= 400) throw Exception('Search albums failed');
     final data = jsonDecode(response.body);
     final results = (data['results'] ?? data['albums']) as List? ?? const [];
     return results
@@ -622,7 +641,7 @@ class Api {
       'ctx': 'web6dot0',
     });
     final response = await http.get(uri, headers: AppConstants.saavnHeaders);
-    if (response.statusCode >= 400) return [];
+    if (response.statusCode >= 400) throw Exception('Search playlists failed');
     final data = jsonDecode(response.body);
     final results = data['results'] as List? ?? const [];
     return results
@@ -661,7 +680,7 @@ class Api {
         if (s.startsWith('album')) return 'album';
         if (s.startsWith('artist') || s.startsWith('singer')) return 'artist';
         if (s.startsWith('playlist')) return 'playlist';
-        return fallback.startsWith('song') ? 'song' : fallback;
+        return fallback.endsWith('s') ? fallback.substring(0, fallback.length - 1) : fallback;
       }
 
       for (final bucket in buckets) {
@@ -749,104 +768,114 @@ class Api {
     return null;
   }
 
-  /// Fetch related songs (Up Next) using album siblings + primary artists mix.
+  static final Map<String, String> _stationCache = {};
+
+  /// Create radio station for song using webradio.createStation (or webradio.createEntityStation fallback).
+  static Future<String?> createStation(String songId) async {
+    if (_stationCache.containsKey(songId)) {
+      return _stationCache[songId];
+    }
+    // 1. Try webradio.createStation with pid
+    try {
+      final uri = Uri.parse(AppConstants.saavnApiBaseUrl).replace(queryParameters: {
+        '__call': 'webradio.createStation',
+        'pid': songId,
+        '_format': 'json',
+        '_marker': '0',
+        'ctx': 'android',
+        'api_version': '4',
+      });
+      final res = await http.get(uri, headers: AppConstants.saavnHeaders);
+      if (res.statusCode < 400) {
+        final data = jsonDecode(res.body);
+        if (data is Map && data['stationid'] != null) {
+          final sid = data['stationid'].toString().trim();
+          if (sid.isNotEmpty) {
+            _stationCache[songId] = sid;
+            return sid;
+          }
+        }
+      }
+    } catch (_) {}
+
+    // 2. Fallback: webradio.createEntityStation with entity_id: ["<songId>"], entity_type: "queue"
+    try {
+      final uri = Uri.parse(AppConstants.saavnApiBaseUrl).replace(queryParameters: {
+        '__call': 'webradio.createEntityStation',
+        'entity_id': jsonEncode([songId]),
+        'entity_type': 'queue',
+        '_format': 'json',
+        '_marker': '0',
+        'ctx': 'android',
+        'api_version': '4',
+      });
+      final res = await http.get(uri, headers: AppConstants.saavnHeaders);
+      if (res.statusCode < 400) {
+        final data = jsonDecode(res.body);
+        if (data is Map && data['stationid'] != null) {
+          final sid = data['stationid'].toString().trim();
+          if (sid.isNotEmpty) {
+            _stationCache[songId] = sid;
+            return sid;
+          }
+        }
+      }
+    } catch (_) {}
+
+    return null;
+  }
+
+  /// Fetch next suggested songs via webradio.getSong
   static Future<List<Song>> suggestions(String songId,
       {int limit = AppConstants.suggestionsBatchSize}) async {
     try {
-      final uri = Uri.parse(AppConstants.saavnApiBaseUrl).replace(queryParameters: {
-        '__call': 'song.getDetails',
-        'pids': songId,
-        '_format': 'json',
-        '_marker': '0',
-        'api_version': '4',
-        'ctx': 'web6dot0',
-      });
-      final response = await http.get(uri, headers: AppConstants.saavnHeaders);
-      if (response.statusCode >= 400) return [];
-      final data = jsonDecode(response.body);
-      final songs = data['songs'] as List?;
-      if (songs == null || songs.isEmpty) return [];
-
-      final seedSong = songs.first as Map;
-      final mi = seedSong['more_info'] is Map ? seedSong['more_info'] as Map : null;
-      final albumId = mi?['album_id']?.toString();
-      final primaryArtists = (mi?['artistMap']?['primary_artists'] as List? ?? const [])
-          .whereType<Map>()
-          .toList();
-
-      final seenIds = <String>{songId};
-      final albumPicks = <Song>[];
-      final artistPicks = <Song>[];
-
-      // 1. Album siblings
-      if (albumId != null && albumId.isNotEmpty && albumId != '0') {
-        try {
-          final albUri = Uri.parse(AppConstants.saavnApiBaseUrl).replace(queryParameters: {
-            '__call': 'content.getAlbumDetails',
-            'albumid': albumId,
-            '_format': 'json',
-            '_marker': '0',
-            'api_version': '4',
-            'ctx': 'web6dot0',
-          });
-          final albRes = await http.get(albUri, headers: AppConstants.saavnHeaders);
-          if (albRes.statusCode < 400) {
-            final albData = jsonDecode(albRes.body);
-            final list = (albData['list'] ?? albData['songs']) as List? ?? const [];
-            for (final item in list.whereType<Map>()) {
-              final s = Song.fromJson(Map<String, dynamic>.from(item));
-              if (s.id.isNotEmpty && !seenIds.contains(s.id)) {
-                seenIds.add(s.id);
-                albumPicks.add(s);
+      final stationId = await createStation(songId);
+      if (stationId != null && stationId.isNotEmpty) {
+        final uri = Uri.parse(AppConstants.saavnApiBaseUrl).replace(queryParameters: {
+          '__call': 'webradio.getSong',
+          'stationid': stationId,
+          'k': '$limit',
+          'next': '1',
+          'type': 'freemium',
+          '_format': 'json',
+          '_marker': '0',
+          'ctx': 'android',
+          'api_version': '4',
+        });
+        final response = await http.get(uri, headers: AppConstants.saavnHeaders);
+        if (response.statusCode < 400) {
+          final data = jsonDecode(response.body);
+          if (data is Map) {
+            if (data['error'] != null) {
+              _stationCache.remove(songId);
+            }
+            if (data['stationid'] != null) {
+              _stationCache[songId] = data['stationid'].toString().trim();
+            }
+            final List<Song> results = [];
+            final seenIds = <String>{songId};
+            for (int i = 0; i < limit + 10; i++) {
+              final key = '$i';
+              if (data.containsKey(key)) {
+                final entry = data[key];
+                if (entry is Map && entry['song'] is Map) {
+                  final songMap = Map<String, dynamic>.from(entry['song'] as Map);
+                  final s = Song.fromJson(songMap);
+                  if (s.id.isNotEmpty && !seenIds.contains(s.id)) {
+                    seenIds.add(s.id);
+                    results.add(s);
+                  }
+                }
               }
             }
-          }
-        } catch (_) {}
-      }
-
-      // 2. Artist top tracks
-      for (final artist in primaryArtists.take(2)) {
-        final artistId = artist['id']?.toString();
-        if (artistId == null || artistId.isEmpty) continue;
-        try {
-          final artUri = Uri.parse(AppConstants.saavnApiBaseUrl).replace(queryParameters: {
-            '__call': 'artist.getArtistPageDetails',
-            'artistId': artistId,
-            'n_song': '20',
-            '_format': 'json',
-            '_marker': '0',
-            'api_version': '4',
-            'ctx': 'web6dot0',
-          });
-          final artRes = await http.get(artUri, headers: AppConstants.saavnHeaders);
-          if (artRes.statusCode < 400) {
-            final artData = jsonDecode(artRes.body);
-            final top = (artData['topSongs'] ?? artData['songs']) as List? ?? const [];
-            for (final item in top.whereType<Map>()) {
-              final s = Song.fromJson(Map<String, dynamic>.from(item));
-              if (s.id.isNotEmpty && !seenIds.contains(s.id)) {
-                seenIds.add(s.id);
-                artistPicks.add(s);
-              }
+            if (results.isNotEmpty) {
+              return results.take(limit).toList();
             }
           }
-        } catch (_) {}
+        }
       }
-
-      // 3. Interleave recommendations
-      final merged = <Song>[];
-      final aQueue = List<Song>.from(albumPicks);
-      final bQueue = List<Song>.from(artistPicks);
-      while (aQueue.isNotEmpty || bQueue.isNotEmpty) {
-        if (aQueue.isNotEmpty) merged.add(aQueue.removeAt(0));
-        if (bQueue.isNotEmpty) merged.add(bQueue.removeAt(0));
-        if (aQueue.length > 3) merged.add(aQueue.removeAt(0));
-      }
-
-      return merged.take(limit).toList();
-    } catch (_) {
-      return [];
-    }
+    } catch (_) {}
+    return [];
   }
 
   /// Playlist details directly from JioSaavn.
@@ -2059,17 +2088,22 @@ late final SonixAudioHandler audioHandler;
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  audioHandler = await AudioService.init(
-    builder: () => SonixAudioHandler(),
-    config: const AudioServiceConfig(
-      androidNotificationChannelId:
-          'com.example.song_player_mobile.channel.audio',
-      androidNotificationChannelName: 'Sonix Music Playback',
-      androidNotificationIcon: 'mipmap/ic_launcher',
-      androidShowNotificationBadge: true,
-      androidStopForegroundOnPause: true,
-    ),
-  );
+  try {
+    audioHandler = await AudioService.init(
+      builder: () => SonixAudioHandler(),
+      config: const AudioServiceConfig(
+        androidNotificationChannelId:
+            'com.example.song_player_mobile.channel.audio',
+        androidNotificationChannelName: 'Sonix Music Playback',
+        androidNotificationIcon: 'mipmap/ic_launcher',
+        androidShowNotificationBadge: true,
+        androidStopForegroundOnPause: true,
+      ),
+    );
+  } catch (e) {
+    debugPrint('AudioService.init fallback to local SonixAudioHandler: $e');
+    audioHandler = SonixAudioHandler();
+  }
   runApp(const SonixApp());
 }
 
@@ -2081,10 +2115,12 @@ class SonixApp extends StatefulWidget {
 }
 
 class _SonixAppState extends State<SonixApp> {
+  PlayerStyle _style = PlayerStyle.mono;
   bool _checkedOnboarding = false;
   bool _isOnboarded = false;
   UserProfile? _userProfile;
-  String _themeMode = AppConstants.defaultTheme;
+  Map<PlayerStyle,String> _modes = {};
+  String get _themeMode => _modes[_style] ?? _style.defaultMode;
 
   @override
   void initState() {
@@ -2093,7 +2129,13 @@ class _SonixAppState extends State<SonixApp> {
   }
 
   Future<void> _checkOnboarding() async {
-    final theme = await UserStorage.getThemeMode();
+    final modes = {
+      for (final design in PlayerStyle.values)
+        design: await UserStorage.getThemeMode(
+          style: design.name, fallback: design.defaultMode,
+        ),
+    };
+    final style = PlayerStyle.fromName(await UserStorage.getPlayerStyle());
     final done = await UserStorage.isOnboardingComplete();
     UserProfile? profile;
     if (done) {
@@ -2101,7 +2143,8 @@ class _SonixAppState extends State<SonixApp> {
     }
     if (mounted) {
       setState(() {
-        _themeMode = theme;
+        _modes = modes;
+        _style = style;
         _isOnboarded = done;
         _userProfile = profile;
         _checkedOnboarding = true;
@@ -2117,9 +2160,21 @@ class _SonixAppState extends State<SonixApp> {
   }
 
   void _onThemeChanged(String mode) {
-    setState(() => _themeMode = mode);
-    UserStorage.saveThemeMode(mode);
+    setState(() => _modes = {..._modes, _style: mode});
+    unawaited(UserStorage.saveThemeMode(mode, style: _style.name));
   }
+
+  Future<void> _selectStyle(PlayerStyle style) async {
+    setState(() => _style = style);
+    final saved = await UserStorage.savePlayerStyle(style.name);
+    if (!saved && mounted && _style == style) {
+      _messenger.currentState?.showSnackBar(
+        const SnackBar(content: Text('Could not save theme on this device')),
+      );
+    }
+  }
+
+  final _messenger = GlobalKey<ScaffoldMessengerState>();
 
   ThemeMode get _effectiveThemeMode {
     if (_themeMode == 'light') return ThemeMode.light;
@@ -2129,59 +2184,29 @@ class _SonixAppState extends State<SonixApp> {
 
   @override
   Widget build(BuildContext context) {
-    final lightTheme = ThemeData(
-      brightness: Brightness.light,
-      scaffoldBackgroundColor: AppConstants.colorLightBackground,
-      colorScheme: ColorScheme.fromSeed(
-        seedColor: const Color(0xff0f172a),
-        brightness: Brightness.light,
-        surface: AppConstants.colorLightSurface,
-      ),
-      appBarTheme: const AppBarTheme(
-        backgroundColor: Colors.white,
-        foregroundColor: Color(0xff0f172a),
-        elevation: 0,
-      ),
-      cardColor: AppConstants.colorLightSurface,
-      dividerColor: const Color(0x14000000),
-      iconTheme: const IconThemeData(color: Color(0xff334155)),
-      textTheme: GoogleFonts.manropeTextTheme(
-        ThemeData(brightness: Brightness.light).textTheme.apply(
-          bodyColor: const Color(0xff0f172a),
-          displayColor: const Color(0xff0f172a),
-        ),
-      ),
-      fontFamily: GoogleFonts.manrope().fontFamily,
-    );
-
-    final darkTheme = ThemeData(
-      brightness: Brightness.dark,
-      scaffoldBackgroundColor: _ink,
-      colorScheme: ColorScheme.fromSeed(
-        seedColor: Colors.white,
-        brightness: Brightness.dark,
-        surface: _surface,
-      ),
-      appBarTheme: const AppBarTheme(
-        backgroundColor: Color(0xee080808),
-        foregroundColor: Colors.white,
-        elevation: 0,
-      ),
-      cardColor: _surface,
-      dividerColor: Colors.white12,
-      iconTheme: const IconThemeData(color: Colors.white),
-      textTheme: GoogleFonts.manropeTextTheme(
-        ThemeData(brightness: Brightness.dark).textTheme,
-      ),
-      fontFamily: GoogleFonts.manrope().fontFamily,
-    );
-
     return MaterialApp(
       debugShowCheckedModeBanner: false,
-      title: 'Sonix',
+      title: 'Sonix Music',
+      scrollBehavior: const MaterialScrollBehavior().copyWith(
+        dragDevices: {
+          ui.PointerDeviceKind.touch,
+          ui.PointerDeviceKind.mouse,
+          ui.PointerDeviceKind.trackpad,
+          ui.PointerDeviceKind.stylus,
+        },
+      ),
+      scaffoldMessengerKey: _messenger,
+      builder: (context, child) =>
+          Appearance(
+            style: _style,
+            select: _selectStyle,
+            modes: _modes,
+            selectMode: _onThemeChanged,
+            child: child!,
+          ),
       themeMode: _effectiveThemeMode,
-      theme: lightTheme,
-      darkTheme: darkTheme,
+      theme: _style.theme(true),
+      darkTheme: _style.theme(false),
       home: !_checkedOnboarding
           ? Scaffold(
               backgroundColor: _effectiveThemeMode == ThemeMode.light
@@ -2196,11 +2221,7 @@ class _SonixAppState extends State<SonixApp> {
               ),
             )
           : (_isOnboarded
-                ? SonixHome(
-                    userProfile: _userProfile,
-                    currentTheme: _themeMode,
-                    onAppThemeChanged: _onThemeChanged,
-                  )
+                ? SonixHome(userProfile: _userProfile)
                 : OnboardingScreen(onComplete: _onComplete)),
     );
   }
@@ -2214,19 +2235,16 @@ class SonixHome extends StatefulWidget {
   const SonixHome({
     super.key,
     this.userProfile,
-    this.currentTheme,
-    this.onAppThemeChanged,
   });
 
   final UserProfile? userProfile;
-  final String? currentTheme;
-  final ValueChanged<String>? onAppThemeChanged;
 
   @override
   State<SonixHome> createState() => _SonixHomeState();
 }
 
-class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
+class _SonixHomeState extends State<SonixHome>
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   UserProfile? _userProfile;
   final _search = TextEditingController();
   final _searchFocusNode = FocusNode();
@@ -2236,7 +2254,6 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
   bool _fullSearchSubmitted = false;
   List<String> _recentSearches = [];
   late final CrossfadePlayer _audio;
-  late final AnimationController _gradientAnim;
   late final AnimationController _queueAnim;
 
   List<Artist> _artistResults = [];
@@ -2263,10 +2280,31 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
   Map<String, Song> _likedSongs = {};
   bool _viewingLikedSongs = false;
   List<Song> _offlineSongs = [];
+  final _downloads = <int, Song>{};
+  final _preparingDownloads = <String>{};
+  Timer? _downloadTimer;
+  bool _checkingDownloads = false;
+  bool _watchDownloads = true;
+
+  void _addDownloadedSong(Song song, String path) {
+    if (_offlineSongs.any((s) => s.streamUrl == path)) return;
+    setState(() {
+      _offlineSongs.insert(0, Song(
+        id: 'offline_$path',
+        title: song.title,
+        artist: song.artist,
+        album: song.album,
+        artwork: song.artwork,
+        duration: song.duration,
+        streamUrl: path,
+      ));
+    });
+    _saveOfflineSongs();
+  }
+
   bool _viewingOfflineSongs = false;
   bool _isScanningOffline = false;
-  String _songQuality = '320kbps';
-  String _themeMode = AppConstants.defaultTheme;
+  String _songQuality = AppConstants.defaultSongQuality;
   String _musicLanguage = 'English';
   Timer? _sleepTimer;
   DateTime? _sleepTimerEndTime;
@@ -2274,10 +2312,18 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
   String _eqPreset = 'Flat';
   List<double> _eqBands = [0.0, 0.0, 0.0, 0.0, 0.0];
   double _eqBassBoost = 0.0;
-  late final PageController _speedDialPageCtrl;
-  int _speedDialPage = 0;
+  _Shelf _shelf = _Shelf.all;
   late final PageController _fullScreenPageCtrl;
-  double _fsVerticalDragDist = 0.0;
+  late final AnimationController _playerProgress;
+  final _playerStageKey = GlobalKey();
+  final _miniBoundsKey = GlobalKey();
+  final _miniArtKey = GlobalKey();
+  final _playerBoundsKey = GlobalKey();
+  final _playerArtKey = GlobalKey();
+  double _playerDragDistance = 0;
+  bool _draggingPlayer = false;
+  bool _dragFromPlayer = false;
+  bool _dragFromScroll = false;
 
   bool get _isHindi => _musicLanguage.toLowerCase() == 'hindi';
   List<Song> get _effectiveSpeedDialSongs =>
@@ -2293,36 +2339,38 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
   List<Playlist> get _effectiveFeaturedPlaylists =>
       _isHindi ? _hindiFeaturedPlaylists : _featuredPlaylists;
 
+  PlayerStyle get _style => Appearance.styleOf(context);
+  PlayerPalette get _palette => _style.palette(_isLight);
   bool get _isLight => Theme.of(context).brightness == Brightness.light;
-  Color get _bg =>
-      _isLight ? AppConstants.colorLightBackground : AppConstants.colorInk;
-  Color get _cardBg =>
-      _isLight ? AppConstants.colorLightSurface : AppConstants.colorSurface;
-  Color get _sheetBg =>
-      _isLight ? AppConstants.colorSheetLight : AppConstants.colorSheetDark;
-  Color get _headerBg =>
-      _isLight ? AppConstants.colorHeaderLight : AppConstants.colorHeaderDark;
-  Color get _textColor =>
-      _isLight ? AppConstants.colorTextLight : AppConstants.colorTextDark;
-  Color get _subtextColor =>
-      _isLight ? AppConstants.colorSubtextLight : AppConstants.colorSubtextDark;
-  Color get _borderColor =>
-      _isLight ? AppConstants.colorBorderLight : AppConstants.colorBorderDark;
-  Color get _dividerColor =>
-      _isLight ? AppConstants.colorDividerLight : AppConstants.colorDividerDark;
-  Color get _inputFill =>
-      _isLight ? AppConstants.colorInputFillLight : AppConstants.colorInputFillDark;
+  Color get _bg => _palette.background;
+  Color get _cardBg => _palette.surface;
+  Color get _sheetBg => _palette.surface;
+  Color get _textColor => _palette.ink;
+  Color get _subtextColor => _palette.secondary;
+  Color get _borderColor => _palette.edge;
 
   Playlist? _openedPlaylist;
+  List<Playlist> _personalPlaylists = [];
+
+  void _replacePersonalPlaylists(List<Playlist> items) {
+    setState(() {
+      _personalPlaylists = items;
+      if (_openedPlaylist?.isPersonal == true) {
+        _openedPlaylist = items.where((p) => p.id == _openedPlaylist!.id).firstOrNull;
+      }
+    });
+  }
   bool _loadingPlaylist = false;
 
   Song? _current;
+  int _searchRequest = 0;
   bool _searching = false;
+  bool _searchError = false;
+  _SearchFilter _filter = _SearchFilter.all;
   bool _homeMode = true;
   bool _noticeVisible = true;
   bool _fullScreen = false;
   bool _fullScreenLyrics = false;
-  bool _lyricsOpen = false;
   bool _isLoadingTrack = false;
   bool _isLoadingLyrics = false;
   int _playRequest = 0;
@@ -2338,18 +2386,9 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
   final Map<String, Future<List<Color>>> _paletteFutures = {};
 
   @override
-  void didUpdateWidget(covariant SonixHome oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.currentTheme != null &&
-        widget.currentTheme != oldWidget.currentTheme) {
-      _themeMode = widget.currentTheme!;
-    }
-  }
-
-  @override
   void initState() {
     super.initState();
-    _themeMode = widget.currentTheme ?? AppConstants.defaultTheme;
+    WidgetsBinding.instance.addObserver(this);
     _audio = audioHandler.player;
     audioHandler.onSkipNext = _next;
     audioHandler.onSkipPrevious = _previous;
@@ -2376,16 +2415,15 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
       });
     }
     _loadLikedSongs();
-    _loadOfflineSongs();
+    _loadPersonalPlaylists();
+    _loadOfflineSongs().then((_) => _restoreDownloads());
     _loadRecentSearches();
     _loadHistory();
     _loadEqualizer();
     UserStorage.getSongQuality().then((q) {
       if (mounted) setState(() => _songQuality = q);
     });
-    UserStorage.getThemeMode().then((m) {
-      if (mounted) setState(() => _themeMode = m);
-    });
+
     UserStorage.getRepeatMode().then((modeStr) {
       if (!mounted) return;
       setState(() {
@@ -2405,19 +2443,12 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
     UserStorage.getShuffle().then((shuffled) {
       if (mounted) setState(() => _isShuffle = shuffled);
     });
-    _gradientAnim = AnimationController(
-      vsync: this,
-      duration: const Duration(
-          seconds: AppConstants.backgroundAnimationDurationSeconds),
-    )..repeat(reverse: true);
     _queueAnim = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 320),
     );
-    _speedDialPageCtrl = PageController();
-    _fullScreenPageCtrl = PageController();
-    _search.addListener(_onSearchChanged);
-    _searchFocusNode.addListener(_onSearchFocusChanged);
+    _playerProgress = AnimationController(vsync: this);
+    _fullScreenPageCtrl = PageController(keepPage: false);
     _playingSub = _audio.playingStream.listen((isPlaying) {
       if (isPlaying) {
         if (!_historyAddedForCurrent && _current != null) {
@@ -2454,15 +2485,9 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
       }
       if (mounted) setState(() {});
     });
-  }
 
-  void _onSearchFocusChanged() {
-    if (_searchFocusNode.hasFocus && _homeMode) {
-      setState(() {
-        _homeMode = false;
-        _fullSearchSubmitted = false;
-      });
-    }
+    JarvisService.instance.onShowListeningOverlay = () => _listen(wakeWord: true);
+    JarvisService.instance.init();
   }
 
   Future<void> _loadRecentSearches() async {
@@ -2470,47 +2495,40 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
     if (mounted) setState(() => _recentSearches = list);
   }
 
-  void _onSearchChanged() {
-    final query = _search.text.trim();
-    if (query.isEmpty) {
-      _searchDebounceTimer?.cancel();
-      if (mounted) {
-        setState(() {
-          _searchSuggestions = [];
-          _loadingSuggestions = false;
-          _fullSearchSubmitted = false;
-        });
-      }
-      return;
-    }
-
-    if (_homeMode) {
-      setState(() {
-        _homeMode = false;
-        _fullSearchSubmitted = false;
-      });
-    } else if (_fullSearchSubmitted) {
-      setState(() => _fullSearchSubmitted = false);
-    }
-
+  void _onSearchChanged(String value) {
+    final query = value.trim();
+    final request = ++_searchRequest;
     _searchDebounceTimer?.cancel();
-    _searchDebounceTimer = Timer(const Duration(milliseconds: 250), () {
-      _fetchSearchSuggestions(query);
+    setState(() {
+      _fullSearchSubmitted = false;
+      _searchSuggestions = [];
+      _loadingSuggestions = query.isNotEmpty;
+    });
+    if (query.isEmpty) return;
+    _searchDebounceTimer = Timer(const Duration(milliseconds: 250), () async {
+      final suggestions = await Api.getSuggestions(query).timeout(
+        const Duration(seconds: 6), onTimeout: () => <SearchSuggestion>[],
+      );
+      if (!mounted || request != _searchRequest) return;
+      setState(() {
+        _searchSuggestions = suggestions;
+        _loadingSuggestions = false;
+      });
     });
   }
 
-  Future<void> _fetchSearchSuggestions(String query) async {
-    if (!mounted || query.isEmpty) return;
-    setState(() => _loadingSuggestions = true);
-    final suggestions = await Api.getSuggestions(query, limit: 16);
-    if (!mounted || _search.text.trim() != query) return;
-    setState(() {
-      _searchSuggestions = suggestions;
-      _loadingSuggestions = false;
-    });
+  void _editQuery(String text) {
+    _search.value = TextEditingValue(
+      text: text, selection: TextSelection.collapsed(offset: text.length),
+    );
+    _onSearchChanged(text);
+    _searchFocusNode.requestFocus();
   }
+
+  void _selectFilter(_SearchFilter filter) => setState(() => _filter = filter);
 
   void _exitSearch() {
+    _searchRequest++;
     _search.clear();
     _searchFocusNode.unfocus();
     _searchDebounceTimer?.cancel();
@@ -2528,14 +2546,14 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    JarvisService.instance.onShowListeningOverlay = null;
+    _downloadTimer?.cancel();
     _sleepTimer?.cancel();
-    _gradientAnim.dispose();
+    _playerProgress.dispose();
     _queueAnim.dispose();
-    _speedDialPageCtrl.dispose();
     _fullScreenPageCtrl.dispose();
     _searchDebounceTimer?.cancel();
-    _search.removeListener(_onSearchChanged);
-    _searchFocusNode.removeListener(_onSearchFocusChanged);
     _searchFocusNode.dispose();
     _playingSub?.cancel();
     _processingStateSub?.cancel();
@@ -2545,113 +2563,73 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
     super.dispose();
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    if (state == AppLifecycleState.resumed) {
+      _watchDownloads = true;
+      _checkDownloads();
+      JarvisService.instance.onAppForeground();
+    } else if (state == AppLifecycleState.paused ||
+               state == AppLifecycleState.detached ||
+               state == AppLifecycleState.hidden) {
+      final route = _voiceRoute;
+      if (route != null && route.isActive) route.navigator?.removeRoute(route);
+      _watchDownloads = false;
+      _downloadTimer?.cancel();
+      JarvisService.instance.onAppBackground();
+    }
+  }
+
   /* ------------------------------- SEARCH -------------------------------- */
 
-  Future<void> _runSearch(String value) async {
+  Future<void> _rememberSearch(String query) async {
+    await UserStorage.saveRecentSearch(query);
+    await _loadRecentSearches();
+  }
+
+  Future<void> _runSearch(String value, {bool retry = false}) async {
     final query = value.trim();
-    if (query.isEmpty) {
-      _exitSearch();
-      return;
-    }
+    if (query.isEmpty) return;
+    final request = ++_searchRequest;
     _searchFocusNode.unfocus();
     _searchDebounceTimer?.cancel();
-
-    // Persist to recent searches
-    await UserStorage.saveRecentSearch(query);
-    unawaited(_loadRecentSearches());
-
+    _search.value = TextEditingValue(
+      text: query, selection: TextSelection.collapsed(offset: query.length),
+    );
+    if (!retry) unawaited(_rememberSearch(query));
     setState(() {
+      if (!retry) _filter = _SearchFilter.all;
+      _searchError = false;
       _searching = true;
       _homeMode = false;
       _fullSearchSubmitted = true;
+      _loadingSuggestions = false;
       _searchSuggestions = [];
-      _openedPlaylist = null;
-      _viewingLikedSongs = false;
-      _viewingOfflineSongs = false;
+      _artistResults = [];
+      _results = [];
+      _albumResults = [];
+      _playlistResults = [];
     });
-    try {
-      // Fetch artists, songs, albums, and playlists in parallel
-      final searchResults = await Future.wait([
-        Api.searchArtists(query, n: 10),
-        Api.searchSongs(query, n: 20),
-        Api.searchAlbums(query, n: 10),
-        Api.searchPlaylists(query, n: 10),
-      ]);
-      final artists = searchResults[0] as List<Artist>;
-      final songs = searchResults[1] as List<Song>;
-      final albums = searchResults[2] as List<Album>;
-      final playlists = searchResults[3] as List<Playlist>;
-      if (!mounted) return;
-      setState(() {
-        _artistResults = artists;
-        _results = songs;
-        _albumResults = albums;
-        _playlistResults = playlists;
-      });
-    } catch (_) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Search failed. Please try again.')),
-        );
+
+    // Each category can arrive independently. Editing, resubmitting or leaving
+    // invalidates all outstanding responses, even if the next query is identical.
+    Future<void> fetch<T>(Future<List<T>> call, ValueChanged<List<T>> apply) async {
+      try {
+        final rows = await call.timeout(const Duration(seconds: 10));
+        if (mounted && request == _searchRequest) setState(() => apply(rows));
+      } catch (_) {
+        if (mounted && request == _searchRequest) setState(() => _searchError = true);
       }
-    } finally {
-      if (mounted) setState(() => _searching = false);
     }
-  }
 
-  Future<void> _playSuggestionSong(SearchSuggestion suggestion) async {
-    final song = Song(
-      id: suggestion.id,
-      title: suggestion.title,
-      artist: suggestion.subtitle.isNotEmpty ? suggestion.subtitle : 'Artist',
-      album: 'JioSaavn',
-      artwork: suggestion.image,
-    );
-    await _playSongForSuggestionMode(song);
-  }
-
-  Future<void> _openAlbumById(String id, [String? title, String? artwork]) async {
-    await _openPlaylist(Playlist(
-      id: id,
-      title: title ?? 'Album',
-      artwork: artwork ?? '',
-      type: 'ALBUM',
-    ));
-  }
-
-  Future<void> _openArtistById(String id, [String? name, String? image]) async {
-    await _openPlaylist(Playlist(
-      id: id,
-      title: name ?? 'Artist',
-      artwork: image ?? '',
-      type: 'ARTIST',
-    ));
-  }
-
-  Future<void> _openPlaylistById(String id, [String? title, String? artwork]) async {
-    await _openPlaylist(Playlist(
-      id: id,
-      title: title ?? 'Playlist',
-      artwork: artwork ?? '',
-      type: 'PLAYLIST',
-    ));
-  }
-
-  Future<void> _onSuggestionTapped(SearchSuggestion suggestion) async {
-    await UserStorage.saveRecentSearch(suggestion.title);
-    unawaited(_loadRecentSearches());
-
-    if (suggestion.isSong) {
-      await _playSuggestionSong(suggestion);
-    } else if (suggestion.isAlbum) {
-      await _openAlbumById(suggestion.id, suggestion.title, suggestion.image);
-    } else if (suggestion.isArtist) {
-      await _openArtistById(suggestion.id, suggestion.title, suggestion.image);
-    } else if (suggestion.isPlaylist) {
-      await _openPlaylistById(suggestion.id, suggestion.title, suggestion.image);
-    } else {
-      _runSearch(suggestion.title);
-    }
+    await Future.wait([
+      fetch(Api.searchSongs(query), (rows) => _results = rows),
+      fetch(Api.searchArtists(query), (rows) => _artistResults = rows),
+      fetch(Api.searchAlbums(query), (rows) => _albumResults = rows),
+      fetch(Api.searchPlaylists(query, n: 10), (rows) => _playlistResults = rows),
+    ]);
+    if (mounted && request == _searchRequest) setState(() => _searching = false);
   }
 
   Future<void> _openPlaylist(Playlist playlist) async {
@@ -2659,10 +2637,10 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
       _openedPlaylist = playlist;
       _viewingLikedSongs = false;
       _viewingOfflineSongs = false;
-      _loadingPlaylist = playlist.songs.isEmpty;
+      _loadingPlaylist = playlist.songs.isEmpty && !playlist.isPersonal;
     });
 
-    if (playlist.songs.isEmpty) {
+    if (playlist.songs.isEmpty && !playlist.isPersonal) {
       try {
         final Playlist? full;
         if (playlist.type == 'ALBUM') {
@@ -2672,22 +2650,70 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
         } else {
           full = await Api.playlist(playlist.id);
         }
-        if (full != null && mounted && _openedPlaylist?.id == playlist.id) {
+        if (mounted && _openedPlaylist == playlist) {
           setState(() {
-            _openedPlaylist = full;
+            _openedPlaylist = full ?? playlist;
             _loadingPlaylist = false;
           });
         }
       } catch (_) {
-        if (mounted) setState(() => _loadingPlaylist = false);
+        if (mounted && _openedPlaylist == playlist) {
+          setState(() => _loadingPlaylist = false);
+        }
       }
     }
   }
 
   /* ------------------------------ PLAYBACK ------------------------------- */
 
+  Future<void> _changeQuality(String quality) async {
+    if (!mounted || quality == _songQuality) return;
+    setState(() => _songQuality = quality);
+    final saved = UserStorage.saveSongQuality(quality);
+    if (_preparedSong != null && !_preparedSong!.isLocalAudio) {
+      _preparedSong = null;
+      _preparedStreamUrl = null;
+      _audio.clearPrepared();
+    }
+    await saved;
+    if (!mounted || quality != _songQuality) return;
+    final song = _current;
+    if (song == null ||
+        song.isLocalAudio ||
+        _isLoadingTrack ||
+        _audio.isCrossfading) {
+      return;
+    }
+    final next = song.playbackUrl(quality);
+    final previous = song.streamUrl;
+    if (next == null || previous == null || next == previous) return;
+    final request = _playRequest;
+    final position = _audio.position;
+    bool stillCurrent() =>
+        mounted &&
+        _playRequest == request &&
+        _songQuality == quality &&
+        _current?.id == song.id;
+    try {
+      await _audio.switchStream(_sourceForSong(song, next), position);
+      if (stillCurrent()) {
+        setState(() => _current = song.copyWith(streamUrl: next));
+      }
+    } catch (_) {
+      if (!stillCurrent()) return;
+      try {
+        await _audio.switchStream(_sourceForSong(song, previous), position);
+        if (stillCurrent()) {
+          _message('This track is using its previous quality.');
+        }
+      } catch (_) {
+        if (stillCurrent()) _message('Could not reload this track.');
+      }
+    }
+  }
+
   AudioSource _sourceForSong(Song song, String stream) {
-    if (stream.startsWith('/') ||
+    if (song.isLocalAudio || stream.startsWith('/') ||
         stream.startsWith('file:') ||
         (stream.length > 2 && stream[1] == ':')) {
       final cleanPath = stream.startsWith('file://')
@@ -2700,19 +2726,16 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
 
   /// Resolve a song's stream URL and full metadata via the API.
   Future<(Song, String?)?> _resolveSong(Song song) async {
-    if (song.id.startsWith('offline_') ||
-        (song.streamUrl != null &&
-            (song.streamUrl!.startsWith('/') ||
-                song.streamUrl!.startsWith('file:') ||
-                (song.streamUrl!.length > 2 && song.streamUrl![1] == ':')))) {
-      return (song, song.streamUrl);
-    }
+    if (song.isLocalAudio) return (song, song.streamUrl);
     Map<String, dynamic>? details;
     try {
       details = await Api.details(song.id);
     } catch (_) {}
     Song resolved = details == null ? song : Song.fromJson(details);
-    if (resolved.downloadUrls.isEmpty) {
+    if (resolved.downloadUrls.isEmpty && song.downloadUrls.isNotEmpty) {
+      resolved = resolved.copyWith(downloadUrls: song.downloadUrls);
+    }
+    if (resolved.downloadUrls.isEmpty && resolved.streamUrl == null) {
       try {
         final query = '${song.title} ${song.artist}';
         final results = await Api.searchSongs(query, n: 5);
@@ -2727,20 +2750,7 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
         }
       } catch (_) {}
     }
-    final urls = resolved.downloadUrls;
-    final match = urls.where((item) => item['quality'] == _songQuality).toList();
-    final stream =
-        (match.isNotEmpty
-                ? match.first
-                : (urls
-                          .where((item) => item['quality'] == '320kbps')
-                          .isNotEmpty
-                      ? urls.firstWhere(
-                          (item) => item['quality'] == '320kbps',
-                        )
-                      : (urls.isEmpty ? null : urls.last)))?['url']
-            as String?;
-    return (resolved, stream);
+    return (resolved, resolved.playbackUrl(_songQuality));
   }
 
   /// Low-level: play a single song directly on the CrossfadePlayer.
@@ -2794,7 +2804,6 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
       _isLoadingLyrics = true;
       _lyrics = null;
       _parsedLyrics = [];
-      _lyricsOpen = false;
       _songPlayStopwatch.reset();
       _historyAddedForCurrent = false;
     });
@@ -2902,6 +2911,68 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
     unawaited(_fetchSuggestions(song.id));
   }
 
+  /// Called when a song is played by Jarvis voice assistant.
+  /// Empties the current playing queue, plays the Jarvis song (making it current),
+  /// and fetches the next 15 suggested songs to populate the queue.
+  Future<void> _playSongFromJarvis(Song song) async {
+    // 1. Empty the current playing queue and set mode to suggestions
+    setState(() {
+      _playbackMode = PlaybackMode.suggestions;
+      _suggestionQueue = [];
+      _playlistQueue = [];
+      _playlistQueueIndex = -1;
+      _isFetchingSuggestions = false;
+      // Truncate any forward history branch so the queue reflects only the new track & its suggestions
+      if (_playbackHistoryIndex >= 0 &&
+          _playbackHistoryIndex < _playbackHistory.length - 1) {
+        _playbackHistory.removeRange(
+          _playbackHistoryIndex + 1,
+          _playbackHistory.length,
+        );
+      }
+    });
+
+    // 2. Play the selected song requested by Jarvis
+    await _play(song);
+    if (!mounted) return;
+
+    // 3. Fetch the next 15 suggested songs and put them on the queue
+    final activeSongId = _current?.id ?? song.id;
+    if (activeSongId.isNotEmpty && !activeSongId.startsWith('offline_')) {
+      await _fetchSuggestionsForJarvis(activeSongId, song);
+    }
+  }
+
+  /// Fetches next 15 suggested songs for a track played by Jarvis and sets _suggestionQueue.
+  Future<void> _fetchSuggestionsForJarvis(String songId, Song fallbackSong) async {
+    _isFetchingSuggestions = true;
+    try {
+      List<Song> suggestions = await Api.suggestions(songId, limit: 15);
+      // Fallback if webradio.getSong returned empty
+      if (suggestions.isEmpty) {
+        final query = fallbackSong.artist.isNotEmpty ? fallbackSong.artist : fallbackSong.title;
+        if (query.isNotEmpty) {
+          try {
+            suggestions = await Api.searchSongs(query, n: 16);
+          } catch (_) {}
+        }
+      }
+      if (!mounted) return;
+      final currentId = _current?.id ?? songId;
+      final unique = suggestions
+          .where((s) => s.id != currentId && !_suggestionQueue.any((q) => q.id == s.id))
+          .take(15)
+          .toList();
+      setState(() {
+        _suggestionQueue = unique;
+      });
+    } catch (e) {
+      debugPrint('[Jarvis] Error fetching suggestions for queue: $e');
+    } finally {
+      _isFetchingSuggestions = false;
+    }
+  }
+
   /// Fetch exactly 15 suggestions. Replaces the suggestion queue entirely.
   Future<void> _fetchSuggestions(String songId) async {
     if (_playbackMode == PlaybackMode.playlist || songId.startsWith('offline_')) {
@@ -2915,9 +2986,13 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
       // Filter out the currently playing song to avoid duplication.
       final currentId = _current?.id;
       final unique = suggestions
-          .where((s) => s.id != currentId)
+          .where((s) => s.id != currentId && !_suggestionQueue.any((q) => q.id == s.id))
           .toList();
-      setState(() => _suggestionQueue = unique);
+      if (_suggestionQueue.isNotEmpty) {
+        setState(() => _suggestionQueue.addAll(unique));
+      } else {
+        setState(() => _suggestionQueue = unique);
+      }
     } catch (_) {
       // Silently ignore fetch errors.
     } finally {
@@ -3268,6 +3343,7 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
     required double spinnerSize,
     required double strokeWidth,
     Color? color,
+    bool solid = false,
   }) {
     final effectiveColor =
         color ?? (_isLight ? const Color(0xff0f172a) : Colors.white);
@@ -3281,11 +3357,13 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
           initialData: _audio.processingState,
           builder: (_, procSnap) {
             final proc = procSnap.data ?? _audio.processingState;
-            final isBuffering = _isLoadingTrack ||
+            final isBuffering =
+                _isLoadingTrack ||
                 proc == ProcessingState.buffering ||
                 proc == ProcessingState.loading;
 
             return IconButton(
+              tooltip: isPlaying ? 'Pause' : 'Play',
               onPressed: isBuffering ? null : _togglePlayPause,
               icon: isBuffering
                   ? SizedBox(
@@ -3297,9 +3375,13 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
                       ),
                     )
                   : Icon(
-                      isPlaying
-                          ? PhosphorIconsRegular.pauseCircle
-                          : PhosphorIconsRegular.playCircle,
+                      solid
+                          ? (isPlaying
+                                ? PhosphorIconsFill.pause
+                                : PhosphorIconsFill.play)
+                          : (isPlaying
+                                ? PhosphorIconsRegular.pauseCircle
+                                : PhosphorIconsRegular.playCircle),
                       size: iconSize,
                       color: effectiveColor,
                     ),
@@ -3312,60 +3394,6 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
 
   void _seek(double seconds) =>
       _audio.seek(Duration(milliseconds: (seconds * 1000).round()));
-
-  Future<void> _download(Song song) async {
-    String? url = song.streamUrl;
-    if (url == null && song.downloadUrls.isNotEmpty) {
-      final match = song.downloadUrls
-          .where((i) => i['quality'] == _songQuality)
-          .toList();
-      url =
-          (match.isNotEmpty ? match.first : song.downloadUrls.last)['url']
-              as String?;
-    }
-    if (url == null) {
-      try {
-        final details = await Api.details(song.id);
-        if (details != null) {
-          final resolved = Song.fromJson(details);
-          final urls = resolved.downloadUrls;
-          final match = urls
-              .where((item) => item['quality'] == _songQuality)
-              .toList();
-          url =
-              (match.isNotEmpty
-                      ? match.first
-                      : (urls
-                                .where((item) => item['quality'] == '320kbps')
-                                .isNotEmpty
-                            ? urls.firstWhere(
-                                (item) => item['quality'] == '320kbps',
-                              )
-                            : (urls.isEmpty ? null : urls.last)))?['url']
-                  as String?;
-        }
-      } catch (_) {}
-    }
-
-    if (url == null) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: const Text('Download link not available for this track'),
-            behavior: SnackBarBehavior.floating,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(10),
-            ),
-            duration: const Duration(seconds: 2),
-          ),
-        );
-      }
-      return;
-    }
-    final uri = Uri.tryParse(url);
-    if (uri == null) return;
-    await launchUrl(uri, mode: LaunchMode.externalApplication);
-  }
 
   /* ------------------------------- PALETTE ------------------------------- */
 
@@ -3435,10 +3463,12 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
   @override
   Widget build(BuildContext context) {
     return PopScope(
-      canPop: !_fullScreen &&
+      canPop:
+          !_fullScreen &&
           _openedPlaylist == null &&
           !_viewingLikedSongs &&
           !_viewingOfflineSongs &&
+          _shelf == _Shelf.all &&
           _homeMode,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) {
@@ -3447,7 +3477,7 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
               _queueAnim.animateTo(0.0, curve: Curves.easeOutCubic);
               return;
             }
-            setState(() => _fullScreen = false);
+            _closePlayer();
           } else if (_openedPlaylist != null) {
             setState(() => _openedPlaylist = null);
           } else if (_viewingLikedSongs) {
@@ -3456,376 +3486,164 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
             setState(() => _viewingOfflineSongs = false);
           } else if (!_homeMode) {
             if (_fullSearchSubmitted && _search.text.trim().isNotEmpty) {
-              setState(() => _fullSearchSubmitted = false);
+              _onSearchChanged(_search.text);
             } else {
               _exitSearch();
             }
+          } else {
+            _selectShelf(_Shelf.all);
           }
         }
       },
       child: Scaffold(
         backgroundColor: _bg,
         body: Stack(
+          key: _playerStageKey,
           children: [
-            SafeArea(
-              child: Column(
-                children: [
-                  if (_openedPlaylist != null)
-                    _playlistHeader()
-                  else if (_viewingLikedSongs)
-                    _likedSongsHeader()
-                  else if (_viewingOfflineSongs)
-                    _offlineSongsHeader()
-                  else
-                    _header(),
-                  Expanded(
-                    child: _openedPlaylist != null
-                        ? _playlistView()
-                        : (_viewingLikedSongs
-                              ? _likedSongsView()
-                              : (_viewingOfflineSongs
-                                    ? _offlineSongsView()
-                                    : (_homeMode
-                                          ? _home()
-                                          : (_fullSearchSubmitted
-                                                ? _searchResults()
-                                                : _searchSuggestionsPage())))),
-                  ),
-                  if (_current != null) _playerBar(),
-                ],
-              ),
-            ),
-
-            // Lyrics bottom sheet overlay.
-            if (_lyricsOpen && _current != null) ...[
-              Positioned.fill(
-                child: GestureDetector(
-                  onTap: () => setState(() => _lyricsOpen = false),
-                  child: Container(color: Colors.black.withValues(alpha: .55)),
-                ),
-              ),
-              Positioned.fill(child: _lyricsSheet()),
-            ],
-
-            // Full screen player overlay.
+            IgnorePointer(ignoring: _fullScreen, child: _styledLibrary()),
             if (_fullScreen && _current != null)
-              Positioned.fill(child: _fullScreenView()),
+              Positioned.fill(child: _playerTransition(_current!)),
           ],
         ),
       ),
     );
   }
 
-  void _openFullScreen() {
-    if (_current == null) return;
-    _queueAnim.value = 0.0;
+  Route<Song>? _voiceRoute;
+  bool _openingVoice = false;
+
+  Future<void> _listen({bool wakeWord = false}) async {
+    if (!mounted || _openingVoice || _voiceRoute != null) return;
+    _openingVoice = true;
+    final jarvis = JarvisService.instance;
+    final resumeMusic = _audio.playing;
+    final prior = _current?.id;
+    Song? selection;
+    try {
+      _searchFocusNode.unfocus();
+      await jarvis.stopWakeWordListening();
+      if (!mounted) return;
+      if (resumeMusic) await _audio.pause();
+      if (!mounted) return;
+      final route = MaterialPageRoute<Song>(
+        fullscreenDialog: true,
+        builder: (_) => JarvisListeningOverlay(
+          wakeWord: wakeWord,
+          recent: _history.isNotEmpty ? _history : _effectiveTrendingSongs,
+          hasHistory: _history.isNotEmpty,
+          search: _voiceSearch,
+          add: _myPlaylists,
+        ),
+      );
+      _voiceRoute = route;
+      selection = await Navigator.of(context).push(route);
+    } finally {
+      _voiceRoute = null;
+      await jarvis.cancelSpeechRecognition();
+      await jarvis.stopAllJarvisAudio();
+      await jarvis.resumeWakeWordListening();
+      _openingVoice = false;
+    }
+    if (!mounted) return;
+    if (selection != null) {
+      await _playSongFromJarvis(selection);
+    } else if (resumeMusic && _current?.id == prior && !_audio.playing) {
+      await _audio.play();
+    }
+  }
+
+  Future<List<Song>> _voiceSearch(String text) async {
+    final query = JarvisService.songQuery(text);
+    if (query.isEmpty) return [];
+    final normalized = query.toLowerCase();
+    final local = _offlineSongs.where((song) =>
+        normalized == song.title.toLowerCase() ||
+        normalized == '${song.title} ${song.artist}'.toLowerCase()).toList();
+    if (local.isNotEmpty) return local;
+    final tracks = await Api.searchSongs(query, n: 8)
+        .timeout(const Duration(seconds: AppConstants.jarvisRequestTimeoutSeconds));
+    return tracks;
+  }
+
+  void _selectShelf(_Shelf shelf) {
+    setState(() => _shelf = shelf);
+  }
+
+  void _closeCollection() => setState(() => _openedPlaylist = null);
+
+  void _navigate(_Destination target) {
+    if (target == _Destination.settings) return _openSettings();
+    if (target == _Destination.search &&
+        !_homeMode &&
+        _openedPlaylist == null &&
+        !_viewingOfflineSongs &&
+        !_viewingLikedSongs) {
+      _searchFocusNode.requestFocus();
+      return;
+    }
+    if (target == _Destination.profile) {
+      _openUserMenu();
+      return;
+    }
+    _exitSearch();
     setState(() {
-      _lyricsOpen = false;
+      _openedPlaylist = null;
+      _viewingLikedSongs = target == _Destination.likes;
+      _viewingOfflineSongs = target == _Destination.offline;
+      _homeMode =
+          target != _Destination.search;
+      _shelf = _Shelf.all;
+    });
+    if (target == _Destination.search) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_homeMode) _searchFocusNode.requestFocus();
+      });
+    }
+    if (_viewingOfflineSongs && _offlineSongs.isEmpty && !_isScanningOffline) {
+      unawaited(_scanDeviceForAudio(showFeedback: false));
+    }
+  }
+
+  void _changePlayerPage(int page) {
+    setState(() => _fullScreenLyrics = page == 1);
+  }
+
+  void _mountPlayer() {
+    if (_fullScreen) return;
+    _queueAnim.value = 0;
+    setState(() {
       _fullScreenLyrics = false;
       _fullScreen = true;
     });
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_fullScreenPageCtrl.hasClients) {
-        _fullScreenPageCtrl.jumpToPage(0);
-      }
-    });
   }
 
-  /* -------------------------------- HEADER ------------------------------- */
+  void _closePlayer() => _settlePlayer(false);
 
-  Widget _header() => Container(
-    padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
-    decoration: BoxDecoration(
-      color: _headerBg,
-      border: Border(bottom: BorderSide(color: _borderColor)),
-    ),
-    child: Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        if (_homeMode) ...[
-          GestureDetector(
-            onTap: () {
-              _search.clear();
-              setState(() {
-                _homeMode = true;
-                _openedPlaylist = null;
-                _viewingLikedSongs = false;
-                _viewingOfflineSongs = false;
-                _artistResults = [];
-                _results = [];
-                _albumResults = [];
-                _playlistResults = [];
-              });
-            },
-            child: Row(
-              children: [
-                Container(
-                  width: 38,
-                  height: 38,
-                  decoration: BoxDecoration(
-                    color: _isLight
-                        ? const Color(0xfff1f3f5)
-                        : Colors.white.withValues(alpha: .1),
-                    borderRadius: BorderRadius.circular(9),
-                  ),
-                  child: Icon(
-                    PhosphorIconsRegular.musicNote,
-                    color: _textColor,
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    if (_userProfile != null && _userProfile!.name.isNotEmpty)
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            'Hello, ',
-                            style: GoogleFonts.manrope(
-                              fontSize: 19.5,
-                              fontWeight: FontWeight.w900,
-                              color: _textColor,
-                              letterSpacing: -0.4,
-                            ),
-                          ),
-                          ShaderMask(
-                            shaderCallback: (bounds) => const LinearGradient(
-                              colors: AppConstants.userNameGradientColors,
-                            ).createShader(
-                              Rect.fromLTWH(0, 0, bounds.width, bounds.height),
-                            ),
-                            blendMode: BlendMode.srcIn,
-                            child: Text(
-                              () {
-                                final first = _userProfile!.name
-                                    .trim()
-                                    .split(RegExp(r'\s+'))
-                                    .first;
-                                if (first.length >
-                                    AppConstants.maxFirstNameLength) {
-                                  return first.substring(
-                                    0,
-                                    AppConstants.maxFirstNameLength,
-                                  );
-                                }
-                                return first;
-                              }(),
-                              style: GoogleFonts.manrope(
-                                fontSize: 19.5,
-                                fontWeight: FontWeight.w900,
-                                letterSpacing: -0.4,
-                              ),
-                            ),
-                          ),
-                        ],
-                      )
-                    else
-                      ShaderMask(
-                        shaderCallback: (bounds) => const LinearGradient(
-                          colors: AppConstants.userNameGradientColors,
-                        ).createShader(
-                          Rect.fromLTWH(0, 0, bounds.width, bounds.height),
-                        ),
-                        blendMode: BlendMode.srcIn,
-                        child: Text(
-                          'Sonix',
-                          style: GoogleFonts.manrope(
-                            fontSize: 20,
-                            fontWeight: FontWeight.w900,
-                            letterSpacing: -0.5,
-                          ),
-                        ),
-                      ),
-                    Text(
-                      _userProfile != null && _userProfile!.name.isNotEmpty
-                          ? 'ENJOY YOUR MUSIC'
-                          : 'SONG PLAYER',
-                      style: GoogleFonts.manrope(
-                        fontSize: 9.5,
-                        color: _subtextColor,
-                        letterSpacing: 1.2,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ],
-                ),
-                const Spacer(),
-                GestureDetector(
-                  onTap: _openEqualizerSheet,
-                  child: Container(
-                    width: 38,
-                    height: 38,
-                    margin: const EdgeInsets.only(right: 10),
-                    decoration: BoxDecoration(
-                      color: _isLight
-                          ? const Color(0xfff1f3f5)
-                          : Colors.white.withValues(alpha: .12),
-                      shape: BoxShape.circle,
-                    ),
-                    child: Stack(
-                      alignment: Alignment.center,
-                      children: [
-                        Icon(
-                          PhosphorIconsRegular.slidersHorizontal,
-                          size: 20,
-                          color:
-                              _eqEnabled ? const Color(0xff3B82F6) : _textColor,
-                        ),
-                        if (_eqEnabled)
-                          Positioned(
-                            top: 7,
-                            right: 7,
-                            child: Container(
-                              width: 6,
-                              height: 6,
-                              decoration: const BoxDecoration(
-                                color: Color(0xff3B82F6),
-                                shape: BoxShape.circle,
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                ),
-                GestureDetector(
-                  onTap: _openUserMenu,
-                  child: CustomPaint(
-                    foregroundPainter: const _GradientCircleBorderPainter(
-                      gradient: LinearGradient(
-                        colors: AppConstants.userNameGradientColors,
-                      ),
-                      strokeWidth: 1,
-                    ),
-                    child: Container(
-                      width: 38,
-                      height: 38,
-                      decoration: BoxDecoration(
-                        color: _isLight
-                            ? const Color(0xfff1f3f5)
-                            : Colors.white.withValues(alpha: .12),
-                        shape: BoxShape.circle,
-                      ),
-                      child: Icon(
-                        PhosphorIconsBold.user,
-                        size: 20,
-                        color: _textColor,
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 12),
-        ],
-        TextField(
-          controller: _search,
-          focusNode: _searchFocusNode,
-          textInputAction: TextInputAction.search,
-          onSubmitted: _runSearch,
-          onTap: () {
-            if (_homeMode) {
-              setState(() {
-                _homeMode = false;
-                _fullSearchSubmitted = false;
-              });
-            }
-          },
-          style: TextStyle(
-            fontSize: 14,
-            fontWeight: FontWeight.w500,
-            color: _textColor,
-          ),
-          decoration: InputDecoration(
-            hintText: 'Search songs, artists, albums...',
-            hintStyle: TextStyle(
-              color: _subtextColor,
-              fontWeight: FontWeight.w400,
-            ),
-            prefixIcon: !_homeMode
-                ? IconButton(
-                    icon: Icon(
-                      PhosphorIconsRegular.arrowLeft,
-                      size: 20,
-                      color: _textColor,
-                    ),
-                    onPressed: _exitSearch,
-                    tooltip: 'Back to Home',
-                  )
-                : Icon(
-                    PhosphorIconsRegular.magnifyingGlass,
-                    size: 19,
-                    color: _subtextColor,
-                  ),
-            suffixIcon: _search.text.isEmpty
-                ? null
-                : IconButton(
-                    icon: Icon(
-                      PhosphorIconsRegular.x,
-                      size: 17,
-                      color: _subtextColor,
-                    ),
-                    onPressed: () {
-                      _search.clear();
-                      setState(() {
-                        _searchSuggestions = [];
-                        _loadingSuggestions = false;
-                        _fullSearchSubmitted = false;
-                      });
-                    },
-                    tooltip: 'Clear',
-                  ),
-            filled: true,
-            fillColor: _inputFill,
-            border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(30),
-              borderSide: BorderSide.none,
-            ),
-            contentPadding: const EdgeInsets.symmetric(vertical: 12),
-          ),
-        ),
-      ],
-    ),
-  );
+  void _openFullScreen() {
+    if (_current == null) return;
+    _mountPlayer();
+    _settlePlayer(true);
+  }
+
+  void _settlePlayer(bool expand) {
+    final curve = _draggingPlayer ? Curves.easeOutCubic : Curves.easeInOut;
+    _draggingPlayer = false;
+    _dragFromScroll = false;
+    if (!expand) _queueAnim.value = 0;
+    final target = expand ? 1.0 : 0.0;
+    final remaining = (target - _playerProgress.value).abs();
+    final duration = MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : Duration(milliseconds: (140 + 300 * remaining).round());
+    // Starting another drag cancels this ticker and its completion callback.
+    _playerProgress
+        .animateTo(target, duration: duration, curve: curve)
+        .then((_) {
+          if (mounted && !expand) setState(() => _fullScreen = false);
+        });
+  }
 
   /* --------------------------------- HOME -------------------------------- */
-
-  Widget _home() => ListView(
-    padding: const EdgeInsets.fromLTRB(14, 18, 14, 120),
-    children: [
-      if (_noticeVisible && AppConstants.noticeContent.trim().isNotEmpty)
-        _notice(),
-      _speedDialSection(),
-      _section('Trending', _effectiveTrendingSongs, horizontal: true),
-      _section('Suggested for You', _effectiveSuggestedSongs),
-      _section('Most Played', _effectiveMostPlayedSongs, horizontal: true),
-      _section('Top Hits', _effectiveTopHitsSongs, horizontal: true),
-      _featuredPlaylistsSection(),
-      _historySection(),
-      const SizedBox(height: 16),
-      Center(
-        child: Text(
-          'Next-generation music streaming experience',
-          style: TextStyle(color: _subtextColor, fontSize: 12),
-        ),
-      ),
-      const SizedBox(height: 6),
-      Center(
-        child: Text(
-          '© 2026 Sonix Music Streaming Inc.',
-          style: TextStyle(
-            color: _isLight
-                ? const Color(0xff94a3b8)
-                : const Color(0xff57575d),
-            fontSize: 11,
-          ),
-        ),
-      ),
-    ],
-  );
 
   Widget _notice() {
     if (AppConstants.noticeContent.trim().isEmpty) {
@@ -3893,643 +3711,6 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
     );
   }
 
-  Widget _speedDialSection() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        // Header & Note
-        Padding(
-          padding: const EdgeInsets.only(bottom: 10),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                'Speed Dial',
-                style: TextStyle(
-                  fontSize: 20,
-                  fontWeight: FontWeight.w800,
-                  color: _textColor,
-                ),
-              ),
-              if (AppConstants.speedDialNoteText.trim().isNotEmpty) ...[
-                const SizedBox(height: 3),
-                Text(
-                  AppConstants.speedDialNoteText.trim(),
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w500,
-                    color: _subtextColor,
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-
-        // 3x3 Grid across 3 Horizontally Swipeable Pages
-        LayoutBuilder(
-          builder: (context, constraints) {
-            final totalWidth = constraints.maxWidth;
-            final itemSpacing = AppConstants.speedDialItemSpacing;
-            final slideGap = AppConstants.speedDialSlideGap;
-            final slideHorizontalPadding = slideGap / 2.0;
-            const crossAxisCount = 3;
-
-            // Width available for the 3 columns on a single slide
-            final availableSlideWidth =
-                totalWidth - (slideHorizontalPadding * 2);
-            final cardWidth =
-                (availableSlideWidth - (itemSpacing * (crossAxisCount - 1))) /
-                    crossAxisCount;
-            final cardHeight = cardWidth + 24.0;
-            final gridHeight = (cardHeight * 3) + (itemSpacing * 2);
-
-            return SizedBox(
-              height: gridHeight,
-              child: PageView.builder(
-                controller: _speedDialPageCtrl,
-                physics: const BouncingScrollPhysics(
-                  parent: AlwaysScrollableScrollPhysics(),
-                ),
-                clipBehavior: Clip.none,
-                itemCount: 3,
-                onPageChanged: (page) => setState(() => _speedDialPage = page),
-                itemBuilder: (context, pageIndex) {
-                  final songsList = _effectiveSpeedDialSongs;
-                  final startIndex = pageIndex * 9;
-                  final endIndex =
-                      math.min(startIndex + 9, songsList.length);
-                  final pageSongs = songsList.sublist(
-                    startIndex.clamp(0, songsList.length),
-                    endIndex.clamp(0, songsList.length),
-                  );
-
-                  return Padding(
-                    padding: EdgeInsets.symmetric(
-                      horizontal: slideHorizontalPadding,
-                    ),
-                    child: Column(
-                      children: [
-                        for (int row = 0; row < 3; row++) ...[
-                          if (row > 0) SizedBox(height: itemSpacing),
-                          Row(
-                            children: [
-                              for (int col = 0; col < 3; col++) ...[
-                                if (col > 0) SizedBox(width: itemSpacing),
-                                Expanded(
-                                  child: (row * 3 + col < pageSongs.length)
-                                      ? _speedDialCard(
-                                          pageSongs[row * 3 + col],
-                                          cardWidth,
-                                        )
-                                      : const SizedBox(),
-                                ),
-                              ],
-                            ],
-                          ),
-                        ],
-                      ],
-                    ),
-                  );
-                },
-              ),
-            );
-          },
-        ),
-
-        const SizedBox(height: 12),
-
-        // Pagination Dots Indicator
-        Center(
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: List.generate(3, (index) {
-              final isActive = _speedDialPage == index;
-              return GestureDetector(
-                onTap: () {
-                  _speedDialPageCtrl.animateToPage(
-                    index,
-                    duration: const Duration(milliseconds: 320),
-                    curve: Curves.easeOutCubic,
-                  );
-                },
-                behavior: HitTestBehavior.opaque,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 3,
-                    vertical: 4,
-                  ),
-                  child: AnimatedContainer(
-                    duration: const Duration(milliseconds: 240),
-                    curve: Curves.easeOutCubic,
-                    width: isActive ? 18 : 6,
-                    height: 6,
-                    decoration: BoxDecoration(
-                      color: isActive
-                          ? const Color(0xff3B82F6)
-                          : (_isLight
-                              ? const Color(0x28000000)
-                              : Colors.white.withValues(alpha: 0.2)),
-                      borderRadius: BorderRadius.circular(3),
-                    ),
-                  ),
-                ),
-              );
-            }),
-          ),
-        ),
-
-        const SizedBox(height: 26),
-      ],
-    );
-  }
-
-  Widget _speedDialCard(Song song, double size) {
-    final isCurrent = _current != null &&
-        (_current!.id == song.id ||
-            (_current!.title.toLowerCase() == song.title.toLowerCase()));
-    final isPlaying = isCurrent && _audio.playing;
-
-    return GestureDetector(
-      onTap: () => _playSongForSuggestionMode(song),
-      behavior: HitTestBehavior.opaque,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          // Square album artwork with rounded corners
-          AspectRatio(
-            aspectRatio: 1.0,
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(10),
-                  child: _art(song.artwork, width: size, height: size),
-                ),
-                // Darkened image and centered wave sound icon when playing
-                if (isCurrent) ...[
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(10),
-                    child: Container(
-                      color: Colors.black.withValues(alpha: 0.44),
-                    ),
-                  ),
-                  Center(
-                    child: Icon(
-                      isPlaying
-                          ? PhosphorIconsBold.waveform
-                          : PhosphorIconsFill.play,
-                      size: (size * 0.28).clamp(22.0, 30.0),
-                      color: Colors.white,
-                    ),
-                  ),
-                ],
-                // Subtle progress indicator for the currently playing song
-                if (isCurrent)
-                  Positioned(
-                    bottom: 0,
-                    left: 0,
-                    right: 0,
-                    child: StreamBuilder<Duration>(
-                      stream: _audio.positionStream,
-                      builder: (context, snapshot) {
-                        final pos = snapshot.data ?? Duration.zero;
-                        final dur = _audio.duration ?? Duration.zero;
-                        final progress = (dur.inMilliseconds > 0)
-                            ? (pos.inMilliseconds / dur.inMilliseconds)
-                                .clamp(0.0, 1.0)
-                            : 0.0;
-                        return ClipRRect(
-                          borderRadius: const BorderRadius.vertical(
-                            bottom: Radius.circular(10),
-                          ),
-                          child: Container(
-                            height: 3.5,
-                            color: Colors.black38,
-                            child: FractionallySizedBox(
-                              alignment: Alignment.centerLeft,
-                              widthFactor: progress,
-                              child: Container(
-                                color: const Color(0xff3B82F6),
-                              ),
-                            ),
-                          ),
-                        );
-                      },
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 4),
-          // Song title at the bottom with ellipsis
-          Text(
-            song.title,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: GoogleFonts.manrope(
-              fontSize: 12,
-              fontWeight: FontWeight.w800,
-              color: _textColor,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _section(String title, List<Song> songs, {bool horizontal = false}) =>
-      Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            padding: const EdgeInsets.only(bottom: 12),
-            child: Text(
-              title,
-              style: GoogleFonts.manrope(
-                fontSize: 20,
-                fontWeight: FontWeight.w900,
-                color: _textColor,
-                letterSpacing: -0.3,
-              ),
-            ),
-          ),
-          if (horizontal)
-            SizedBox(
-              height: 245,
-              child: ListView.separated(
-                scrollDirection: Axis.horizontal,
-                itemCount: songs.length,
-                separatorBuilder: (_, _) => const SizedBox(width: 14),
-                itemBuilder: (_, i) => _card(songs[i], songs),
-              ),
-            )
-          else
-            Column(children: songs.map((s) => _row(s, songs)).toList()),
-          const SizedBox(height: 26),
-        ],
-      );
-
-  Widget _card(Song song, [List<Song>? contextQueue]) {
-    final isCurrent = _current?.id == song.id;
-    return GestureDetector(
-      onTap: () => _playSongForSuggestionMode(song),
-      child: SizedBox(
-        width: 145,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Stack(
-              children: [
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(8),
-                  child: _art(song.artwork, width: 145, height: 178),
-                ),
-                Positioned(
-                  top: 8,
-                  right: 8,
-                  child: GestureDetector(
-                    onTap: () => _showSongOptions(song, contextQueue),
-                    child: Container(
-                      width: 30,
-                      height: 30,
-                      decoration: BoxDecoration(
-                        color: Colors.black.withValues(alpha: .65),
-                        shape: BoxShape.circle,
-                        border: Border.all(color: Colors.white12),
-                      ),
-                      child: const Icon(
-                        PhosphorIconsRegular.dotsThreeVertical,
-                        color: Colors.white,
-                        size: 18,
-                      ),
-                    ),
-                  ),
-                ),
-                Positioned(
-                  right: 9,
-                  bottom: 9,
-                  child: CircleAvatar(
-                    radius: 19,
-                    backgroundColor: Colors.white,
-                    child: Icon(
-                      isCurrent && _audio.playing
-                          ? PhosphorIconsRegular.pause
-                          : PhosphorIconsRegular.play,
-                      color: Colors.black,
-                      size: 21,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 9),
-            Text(
-              song.artist.toUpperCase(),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: _subtextColor,
-                fontSize: 10,
-                fontWeight: FontWeight.w600,
-                letterSpacing: .7,
-              ),
-            ),
-            const SizedBox(height: 3),
-            Text(
-              song.title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: GoogleFonts.manrope(
-                fontSize: 14,
-                fontWeight: FontWeight.w800,
-                color: _textColor,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _featuredPlaylistsSection() => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      Padding(
-        padding: const EdgeInsets.only(bottom: 12),
-        child: Row(
-          children: [
-            Icon(PhosphorIconsRegular.playlist, size: 22, color: _textColor),
-            const SizedBox(width: 8),
-            Text(
-              'Featured Playlists',
-              style: GoogleFonts.manrope(
-                fontSize: 20,
-                fontWeight: FontWeight.w900,
-                color: _textColor,
-                letterSpacing: -0.3,
-              ),
-            ),
-          ],
-        ),
-      ),
-      SizedBox(
-        height: 240,
-        child: ListView.separated(
-          scrollDirection: Axis.horizontal,
-          itemCount: _effectiveFeaturedPlaylists.length,
-          separatorBuilder: (_, _) => const SizedBox(width: 14),
-          itemBuilder: (_, i) => _playlistCard(_effectiveFeaturedPlaylists[i]),
-        ),
-      ),
-      const SizedBox(height: 26),
-    ],
-  );
-
-  Widget _historySection() {
-    if (_history.isEmpty) {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            padding: const EdgeInsets.only(bottom: 12),
-            child: Text(
-              'Recently Played',
-              style: GoogleFonts.manrope(
-                fontSize: 20,
-                fontWeight: FontWeight.w900,
-                color: _textColor,
-                letterSpacing: -0.3,
-              ),
-            ),
-          ),
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 16),
-            decoration: BoxDecoration(
-              color: _cardBg,
-              borderRadius: BorderRadius.circular(9),
-              border: _isLight ? Border.all(color: _borderColor) : null,
-            ),
-            child: Center(
-              child: Text(
-                'No recently played songs yet',
-                style: TextStyle(color: _subtextColor, fontSize: 13),
-              ),
-            ),
-          ),
-          const SizedBox(height: 26),
-        ],
-      );
-    }
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: const EdgeInsets.only(bottom: 12),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(
-                'Recently Played',
-                style: GoogleFonts.manrope(
-                  fontSize: 20,
-                  fontWeight: FontWeight.w900,
-                  color: _textColor,
-                  letterSpacing: -0.3,
-                ),
-              ),
-              GestureDetector(
-                onTap: _clearHistory,
-                child: Text(
-                  'Clear',
-                  style: TextStyle(
-                    color: _subtextColor,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-        Column(children: _history.map((s) => _row(s, _history)).toList()),
-        const SizedBox(height: 26),
-      ],
-    );
-  }
-
-  Widget _playlistCard(Playlist playlist) => GestureDetector(
-    onTap: () => _openPlaylist(playlist),
-    child: SizedBox(
-      width: 155,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Stack(
-            children: [
-              ClipRRect(
-                borderRadius: BorderRadius.circular(10),
-                child: _art(playlist.artwork, width: 155, height: 155),
-              ),
-              Positioned(
-                bottom: 8,
-                left: 8,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 7,
-                    vertical: 3,
-                  ),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: .75),
-                    borderRadius: BorderRadius.circular(6),
-                    border: Border.all(color: Colors.white12),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(
-                        PhosphorIconsRegular.musicNotes,
-                        size: 11,
-                        color: Colors.white70,
-                      ),
-                      const SizedBox(width: 4),
-                      Text(
-                        '${playlist.songCount > 0 ? playlist.songCount : 20} songs',
-                        style: const TextStyle(
-                          fontSize: 10,
-                          fontWeight: FontWeight.w600,
-                          color: Colors.white70,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              Positioned(
-                right: 8,
-                bottom: 8,
-                child: CircleAvatar(
-                  radius: 17,
-                  backgroundColor: Colors.white,
-                  child: const Icon(
-                    PhosphorIconsRegular.play,
-                    color: Colors.black,
-                    size: 18,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 9),
-          Text(
-            playlist.title,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: GoogleFonts.manrope(
-              fontSize: 13.5,
-              fontWeight: FontWeight.w800,
-              color: _textColor,
-              height: 1.25,
-            ),
-          ),
-          if (playlist.description.isNotEmpty) ...[
-            const SizedBox(height: 3),
-            Text(
-              playlist.description,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: _subtextColor,
-                fontSize: 11,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-          ],
-        ],
-      ),
-    ),
-  );
-
-  Widget _row(Song song, [List<Song>? contextQueue]) {
-    final isCurrent = _current?.id == song.id;
-    final isLiked = _likedSongs.containsKey(song.id);
-    return InkWell(
-      onTap: () => _playSongForSuggestionMode(song),
-      child: Container(
-        margin: const EdgeInsets.only(bottom: 8),
-        padding: const EdgeInsets.all(7),
-        decoration: BoxDecoration(
-          color: isCurrent
-              ? (_isLight
-                  ? const Color(0xffe2e8f0)
-                  : Colors.white.withValues(alpha: .1))
-              : _cardBg,
-          borderRadius: BorderRadius.circular(9),
-          border: _isLight ? Border.all(color: _borderColor) : null,
-        ),
-        child: Row(
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(
-                AppConstants.songRowThumbnailRadius,
-              ),
-              child: _art(song.artwork, width: 55, height: 55),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    song.artist,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: _subtextColor,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    song.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: GoogleFonts.manrope(
-                      fontSize: 14.5,
-                      fontWeight: FontWeight.w800,
-                      color: _textColor,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            IconButton(
-              onPressed: () => _toggleLike(song),
-              icon: Icon(
-                isLiked ? PhosphorIconsFill.heart : PhosphorIconsRegular.heart,
-                color: isLiked ? Colors.redAccent : _subtextColor,
-                size: 20,
-              ),
-              tooltip: isLiked ? 'Unlike' : 'Like',
-            ),
-            IconButton(
-              onPressed: () => _showSongOptions(song, contextQueue),
-              icon: Icon(
-                PhosphorIconsRegular.dotsThreeVertical,
-                size: 20,
-                color: _subtextColor,
-              ),
-              tooltip: 'More options',
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
   Widget _art(String url, {required double width, required double height}) {
     final cleanUrl = url.trim();
     if (cleanUrl.isNotEmpty &&
@@ -4550,1299 +3731,45 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
         );
       }
     }
+    if (cleanUrl.isEmpty) {
+      return _fallbackArtWidget(width, height);
+    }
     final effectiveUrl = cleanUrl.isEmpty ? _fallbackArt : cleanUrl;
     return Image.network(
       effectiveUrl,
       width: width,
       height: height,
       fit: BoxFit.cover,
-      errorBuilder: (_, _, _) => Image.network(
-        _fallbackArt,
-        width: width,
-        height: height,
-        fit: BoxFit.cover,
-        errorBuilder: (_, _, _) => _fallbackArtWidget(width, height),
-      ),
+      errorBuilder: (_, _, _) => _fallbackArtWidget(width, height),
     );
   }
 
-  Widget _fallbackArtWidget(double width, double height) => Container(
-        width: width,
-        height: height,
-        color: _cardBg,
-        child: Icon(PhosphorIconsRegular.musicNote, color: _subtextColor),
-      );
-
-  /* ----------------------------- SEARCH RESULT ---------------------------- */
-
-  Widget _searchSectionHeader(String title, IconData icon, [int? count]) => Padding(
-    padding: const EdgeInsets.only(bottom: 12),
-    child: Row(
-      children: [
-        Icon(icon, size: 20, color: _textColor),
-        const SizedBox(width: 8),
-        Text(
-          count != null && count > 0 ? '$title ($count)' : title,
-          style: GoogleFonts.manrope(
-            fontSize: 20,
-            fontWeight: FontWeight.w900,
-            color: _textColor,
-            letterSpacing: -0.3,
-          ),
-        ),
-      ],
-    ),
-  );
-
-  Widget _artistCard(Artist artist) => GestureDetector(
-    onTap: () => _openPlaylist(artist.toPlaylist()),
-    child: SizedBox(
-      width: 130,
-      child: Column(
-        children: [
-          Container(
-            width: 120,
-            height: 120,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              border: Border.all(
-                color: _isLight ? const Color(0x18000000) : Colors.white24,
-                width: 2.0,
-              ),
-              boxShadow: [
-                BoxShadow(
-                  color: _isLight
-                      ? Colors.black.withValues(alpha: .08)
-                      : Colors.black.withValues(alpha: .5),
-                  blurRadius: 10,
-                  offset: const Offset(0, 4),
-                ),
-              ],
-            ),
-            child: ClipOval(
-              child: _art(artist.image, width: 120, height: 120),
-            ),
-          ),
-          const SizedBox(height: 10),
-          Text(
-            artist.name,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            textAlign: TextAlign.center,
-            style: GoogleFonts.manrope(
-              fontSize: 13.5,
-              fontWeight: FontWeight.w800,
-              color: _textColor,
-            ),
-          ),
-          const SizedBox(height: 3),
-          Text(
-            artist.role.isNotEmpty ? artist.role : 'Artist',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              fontSize: 11.5,
-              color: _subtextColor,
-              fontWeight: FontWeight.w500,
-            ),
-          ),
-        ],
-      ),
-    ),
-  );
-
-  Widget _albumCard(Album album) => GestureDetector(
-    onTap: () => _openPlaylist(album.toPlaylist()),
-    child: SizedBox(
-      width: 142,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Stack(
-            children: [
-              ClipRRect(
-                borderRadius: BorderRadius.circular(10),
-                child: _art(album.artwork, width: 142, height: 142),
-              ),
-              if (album.year.isNotEmpty)
-                Positioned(
-                  bottom: 8,
-                  left: 8,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: .75),
-                      borderRadius: BorderRadius.circular(5),
-                      border: Border.all(color: Colors.white12),
-                    ),
-                    child: Text(
-                      album.year,
-                      style: const TextStyle(
-                        fontSize: 9,
-                        fontWeight: FontWeight.w600,
-                        color: Colors.white70,
-                      ),
-                    ),
-                  ),
-                ),
-              Positioned(
-                right: 8,
-                bottom: 8,
-                child: Container(
-                  width: 32,
-                  height: 32,
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    shape: BoxShape.circle,
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(alpha: .4),
-                        blurRadius: 6,
-                        offset: const Offset(0, 2),
-                      ),
-                    ],
-                  ),
-                  child: const Icon(
-                    PhosphorIconsFill.play,
-                    size: 14,
-                    color: Colors.black,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Text(
-            album.title,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: GoogleFonts.manrope(
-              fontSize: 13.5,
-              fontWeight: FontWeight.w800,
-              color: _textColor,
-            ),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            album.subtitle.isNotEmpty
-                ? album.subtitle
-                : (album.songCount > 0 ? '${album.songCount} songs' : 'Album'),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 11,
-              color: _subtextColor,
-              fontWeight: FontWeight.w500,
-            ),
-          ),
-        ],
-      ),
-    ),
-  );
-
-  /* ---------------------- SEARCH SUGGESTIONS & AUTOCOMPLETE PAGE -------------------- */
-
-  Widget _searchSuggestionsPage() {
-    final query = _search.text.trim();
-    if (query.isEmpty) {
-      return _searchHubView();
-    }
-    return _searchQuerySuggestionsView(query);
-  }
-
-  Widget _searchHubView() {
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 14, 16, 120),
-      children: [
-        if (_recentSearches.isNotEmpty) ...[
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(
-                'Recent Searches',
-                style: TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w700,
-                  color: _textColor,
-                  letterSpacing: .2,
-                ),
-              ),
-              TextButton(
-                onPressed: () async {
-                  await UserStorage.clearRecentSearches();
-                  if (mounted) setState(() => _recentSearches = []);
-                },
-                style: TextButton.styleFrom(
-                  padding: EdgeInsets.zero,
-                  visualDensity: VisualDensity.compact,
-                ),
-                child: Text(
-                  'Clear all',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: _subtextColor,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          ..._recentSearches.map((term) => _recentSearchRow(term)),
-          const SizedBox(height: 24),
-        ],
-
-        Row(
-          children: [
-            const Icon(
-              PhosphorIconsRegular.flame,
-              size: 18,
-              color: Color(0xffff416c),
-            ),
-            const SizedBox(width: 7),
-            Text(
-              'Trending Searches',
-              style: GoogleFonts.manrope(
-                fontSize: 14.5,
-                fontWeight: FontWeight.w800,
-                color: _textColor,
-                letterSpacing: .2,
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: (_isHindi
-                  ? const [
-                      'Arijit Singh',
-                      'Bollywood Hits',
-                      'Sidhu Moose Wala',
-                      'Trending Hindi',
-                      'Shreya Ghoshal',
-                      'Lo-Fi Beats',
-                      'Punjabi Pop',
-                      'Romantic Songs',
-                      'Anuv Jain',
-                      'Pritam',
-                    ]
-                  : const [
-                      'Taylor Swift',
-                      'The Weeknd',
-                      'Drake',
-                      'Billie Eilish',
-                      'Pop Hits',
-                      'Hip Hop Hits',
-                      'Ed Sheeran',
-                      'Dua Lipa',
-                      'Top 50 Global',
-                      'Coldplay',
-                      'Justin Bieber',
-                      'Bruno Mars',
-                    ])
-              .map((tag) => _trendingSearchTag(tag))
-              .toList(),
-        ),
-      ],
-    );
-  }
-
-  Widget _recentSearchRow(String term) {
-    return InkWell(
-      borderRadius: BorderRadius.circular(10),
-      onTap: () {
-        _search.text = term;
-        _search.selection = TextSelection.collapsed(offset: term.length);
-        _runSearch(term);
-      },
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
-        child: Row(
-          children: [
-            Icon(
-              PhosphorIconsRegular.clockCounterClockwise,
-              size: 18,
-              color: _subtextColor,
-            ),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Text(
-                term,
-                style: TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w500,
-                  color: _textColor,
-                ),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
-            IconButton(
-              padding: EdgeInsets.zero,
-              visualDensity: VisualDensity.compact,
-              constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-              icon: Icon(
-                PhosphorIconsRegular.x,
-                size: 15,
-                color: _subtextColor,
-              ),
-              onPressed: () async {
-                await UserStorage.removeRecentSearch(term);
-                unawaited(_loadRecentSearches());
-              },
-              tooltip: 'Remove',
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _trendingSearchTag(String tag) {
-    return InkWell(
-      borderRadius: BorderRadius.circular(20),
-      onTap: () {
-        _search.text = tag;
-        _search.selection = TextSelection.collapsed(offset: tag.length);
-        _runSearch(tag);
-      },
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-        decoration: BoxDecoration(
-          color: _isLight
-              ? const Color(0xfff1f5f9)
-              : Colors.white.withValues(alpha: .08),
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: _borderColor),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              PhosphorIconsRegular.magnifyingGlass,
-              size: 13,
-              color: _subtextColor,
-            ),
-            const SizedBox(width: 6),
-            Text(
-              tag,
-              style: GoogleFonts.manrope(
-                fontSize: 12.5,
-                fontWeight: FontWeight.w700,
-                color: _textColor,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _searchQuerySuggestionsView(String query) {
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 10, 16, 120),
-      children: [
-        // 1. Direct Search Action Banner
-        InkWell(
-          borderRadius: BorderRadius.circular(12),
-          onTap: () => _runSearch(query),
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-            decoration: BoxDecoration(
-              color: _isLight
-                  ? const Color(0xfff8fafc)
-                  : Colors.white.withValues(alpha: .05),
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(
-                color: _isLight
-                    ? const Color(0xffe2e8f0)
-                    : Colors.white.withValues(alpha: .08),
-              ),
-            ),
-            child: Row(
-              children: [
-                Container(
-                  width: 36,
-                  height: 36,
-                  decoration: BoxDecoration(
-                    color: _isLight
-                        ? const Color(0xff0f172a)
-                        : Colors.white.withValues(alpha: .15),
-                    shape: BoxShape.circle,
-                  ),
-                  child: const Center(
-                    child: Icon(
-                      PhosphorIconsRegular.magnifyingGlass,
-                      size: 18,
-                      color: Colors.white,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'Search for "$query"',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w700,
-                          color: _textColor,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        'Search across songs, artists, albums & playlists',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: _subtextColor,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Icon(
-                  PhosphorIconsRegular.arrowRight,
-                  size: 16,
-                  color: _subtextColor,
-                ),
-              ],
-            ),
-          ),
-        ),
-
-        if (_loadingSuggestions && _searchSuggestions.isEmpty) ...[
-          const SizedBox(height: 36),
-          Center(
-            child: SizedBox(
-              width: 22,
-              height: 22,
-              child: CircularProgressIndicator(
-                strokeWidth: 2,
-                color: _isLight ? const Color(0xff0f172a) : Colors.white70,
-              ),
-            ),
-          ),
-        ] else if (_searchSuggestions.isNotEmpty) ...[
-          const SizedBox(height: 18),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(
-                'SUGGESTIONS',
-                style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: 1.1,
-                  color: _subtextColor,
-                ),
-              ),
-              if (_loadingSuggestions)
-                SizedBox(
-                  width: 14,
-                  height: 14,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 1.5,
-                    color: _subtextColor,
-                  ),
-                ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          ..._searchSuggestions.map((s) => _suggestionRow(s, query)),
-        ] else if (!_loadingSuggestions) ...[
-          const SizedBox(height: 48),
-          Center(
-            child: Column(
-              children: [
-                Icon(
-                  PhosphorIconsRegular.magnifyingGlass,
-                  size: 44,
-                  color: _subtextColor.withValues(alpha: .5),
-                ),
-                const SizedBox(height: 14),
-                Text(
-                  'No direct suggestions found',
-                  style: TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w600,
-                    color: _textColor,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  'Press Enter or tap above to search everywhere',
-                  style: TextStyle(fontSize: 12, color: _subtextColor),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ],
-    );
-  }
-
-  Widget _suggestionRow(SearchSuggestion suggestion, String query) {
-    Color badgeColor;
-    Color badgeBg;
-    IconData typeIcon;
-    String typeLabel;
-
-    if (suggestion.isArtist) {
-      badgeColor = const Color(0xffa855f7);
-      badgeBg = const Color(0xffa855f7).withValues(alpha: .12);
-      typeIcon = PhosphorIconsRegular.user;
-      typeLabel = 'ARTIST';
-    } else if (suggestion.isAlbum) {
-      badgeColor = const Color(0xfff59e0b);
-      badgeBg = const Color(0xfff59e0b).withValues(alpha: .12);
-      typeIcon = PhosphorIconsRegular.disc;
-      typeLabel = 'ALBUM';
-    } else if (suggestion.isPlaylist) {
-      badgeColor = const Color(0xff14b8a6);
-      badgeBg = const Color(0xff14b8a6).withValues(alpha: .12);
-      typeIcon = PhosphorIconsRegular.playlist;
-      typeLabel = 'PLAYLIST';
-    } else {
-      badgeColor = const Color(0xff3b82f6);
-      badgeBg = const Color(0xff3b82f6).withValues(alpha: .12);
-      typeIcon = PhosphorIconsRegular.musicNote;
-      typeLabel = 'SONG';
-    }
-
-    return InkWell(
-      borderRadius: BorderRadius.circular(10),
-      onTap: () => _onSuggestionTapped(suggestion),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 4),
-        child: Row(
-          children: [
-            // Artwork / Avatar
-            suggestion.isArtist
-                ? ClipOval(
-                    child: _art(suggestion.image, width: 44, height: 44),
-                  )
-                : ClipRRect(
-                    borderRadius: BorderRadius.circular(8),
-                    child: _art(suggestion.image, width: 44, height: 44),
-                  ),
-            const SizedBox(width: 12),
-
-            // Title & Subtitle + Badge
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    suggestion.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: GoogleFonts.manrope(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w800,
-                      color: _textColor,
-                    ),
-                  ),
-                  const SizedBox(height: 3),
-                  Row(
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 5,
-                          vertical: 1.5,
-                        ),
-                        decoration: BoxDecoration(
-                          color: badgeBg,
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(typeIcon, size: 9, color: badgeColor),
-                            const SizedBox(width: 3),
-                            Text(
-                              typeLabel,
-                              style: TextStyle(
-                                fontSize: 8.5,
-                                fontWeight: FontWeight.w700,
-                                letterSpacing: .5,
-                                color: badgeColor,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      if (suggestion.subtitle.isNotEmpty) ...[
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            suggestion.subtitle,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: _subtextColor,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                ],
-              ),
-            ),
-
-            // Insert into search bar button
-            IconButton(
-              icon: Icon(
-                PhosphorIconsRegular.arrowUpLeft,
-                size: 18,
-                color: _subtextColor,
-              ),
-              tooltip: 'Insert into search',
-              onPressed: () {
-                _search.text = suggestion.title;
-                _search.selection = TextSelection.collapsed(
-                  offset: suggestion.title.length,
-                );
-              },
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _searchResults() {
-    if (_searching) {
-      return const Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            CircularProgressIndicator(),
-            SizedBox(height: 16),
-            Text('Searching music universe...'),
-          ],
-        ),
-      );
-    }
-    final hasAny = _artistResults.isNotEmpty ||
-        _results.isNotEmpty ||
-        _albumResults.isNotEmpty ||
-        _playlistResults.isNotEmpty;
-
-    if (!hasAny) {
-      return const Center(
-        child: Text(
-          'Discover any song, artist, album, or playlist',
-          style: TextStyle(color: _muted),
-        ),
-      );
-    }
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(14, 22, 14, 120),
-      children: [
-        // 1. First row: Artists section (cards)
-        if (_artistResults.isNotEmpty) ...[
-          _searchSectionHeader(
-            'Artists',
-            PhosphorIconsRegular.userCircle,
-            _artistResults.length,
-          ),
-          SizedBox(
-            height: 188,
-            child: ListView.separated(
-              scrollDirection: Axis.horizontal,
-              itemCount: _artistResults.length,
-              separatorBuilder: (_, _) => const SizedBox(width: 14),
-              itemBuilder: (_, i) => _artistCard(_artistResults[i]),
-            ),
-          ),
-          const SizedBox(height: 26),
-        ],
-
-        // 2. Second section: Songs list (top 10 songs only)
-        if (_results.isNotEmpty) ...[
-          _searchSectionHeader(
-            'Songs',
-            PhosphorIconsRegular.musicNotes,
-            math.min(10, _results.length),
-          ),
-          ..._results.take(10).toList().asMap().entries.map(
-            (entry) => _searchRow(entry.key, entry.value),
-          ),
-          const SizedBox(height: 26),
-        ],
-
-        // 3. Third section: Albums (cards)
-        if (_albumResults.isNotEmpty) ...[
-          _searchSectionHeader(
-            'Albums',
-            PhosphorIconsRegular.disc,
-            _albumResults.length,
-          ),
-          SizedBox(
-            height: 205,
-            child: ListView.separated(
-              scrollDirection: Axis.horizontal,
-              itemCount: _albumResults.length,
-              separatorBuilder: (_, _) => const SizedBox(width: 14),
-              itemBuilder: (_, i) => _albumCard(_albumResults[i]),
-            ),
-          ),
-          const SizedBox(height: 26),
-        ],
-
-        // 4. Fourth section: Playlists (cards)
-        if (_playlistResults.isNotEmpty) ...[
-          _searchSectionHeader(
-            'Playlists',
-            PhosphorIconsRegular.playlist,
-            _playlistResults.length,
-          ),
-          SizedBox(
-            height: 235,
-            child: ListView.separated(
-              scrollDirection: Axis.horizontal,
-              itemCount: _playlistResults.length,
-              separatorBuilder: (_, _) => const SizedBox(width: 14),
-              itemBuilder: (_, i) => _playlistCard(_playlistResults[i]),
-            ),
-          ),
-        ],
-      ],
-    );
-  }
-
-  /* ------------------------------ PLAYLIST VIEW --------------------------- */
-
-  Widget _playlistHeader() => Container(
-    padding: const EdgeInsets.fromLTRB(10, 10, 16, 10),
-    decoration: BoxDecoration(
-      color: _headerBg,
-      border: Border(bottom: BorderSide(color: _borderColor)),
-    ),
-    child: Row(
-      children: [
-        IconButton(
-          icon: Icon(PhosphorIconsRegular.arrowLeft, size: 22, color: _textColor),
-          onPressed: () => setState(() => _openedPlaylist = null),
-        ),
-        const SizedBox(width: 4),
-        Expanded(
-          child: Text(
-            _openedPlaylist?.title ?? 'Playlist',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: GoogleFonts.manrope(
-              fontSize: 16.5,
-              fontWeight: FontWeight.w800,
-              color: _textColor,
-            ),
-          ),
-        ),
-      ],
-    ),
-  );
-
-  Widget _playlistView() {
-    final playlist = _openedPlaylist!;
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 120),
-      children: [
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(12),
-              child: _art(playlist.artwork, width: 130, height: 130),
-            ),
-            const SizedBox(width: 16),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 7,
-                      vertical: 3,
-                    ),
-                    decoration: BoxDecoration(
-                      color: _isLight
-                          ? const Color(0xff0f172a).withValues(alpha: .08)
-                          : Colors.white.withValues(alpha: .12),
-                      borderRadius: BorderRadius.circular(5),
-                    ),
-                    child: Text(
-                      playlist.type.toUpperCase(),
-                      style: TextStyle(
-                        fontSize: 9,
-                        letterSpacing: 1.1,
-                        fontWeight: FontWeight.w700,
-                        color: _textColor,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    playlist.title,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: GoogleFonts.manrope(
-                      fontSize: 19,
-                      fontWeight: FontWeight.w900,
-                      height: 1.2,
-                      color: _textColor,
-                    ),
-                  ),
-                  if (playlist.description.isNotEmpty) ...[
-                    const SizedBox(height: 6),
-                    Text(
-                      playlist.description,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(color: _subtextColor, fontSize: 11),
-                    ),
-                  ],
-                  const SizedBox(height: 8),
-                  Text(
-                    '${playlist.songs.isNotEmpty ? playlist.songs.length : (playlist.songCount > 0 ? playlist.songCount : 0)} Songs',
-                    style: TextStyle(
-                      color: _subtextColor,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 20),
-        Row(
-          children: [
-            Expanded(
-              child: ElevatedButton.icon(
-                onPressed: playlist.songs.isEmpty
-                    ? null
-                    : () => _playPlaylist(playlist.songs),
-                icon: Icon(
-                  PhosphorIconsFill.play,
-                  size: 18,
-                  color: _isLight ? Colors.white : Colors.black,
-                ),
-                label: Text(
-                  'Play All',
-                  style: TextStyle(
-                    color: _isLight ? Colors.white : Colors.black,
-                    fontWeight: FontWeight.w800,
-                    fontSize: 14,
-                  ),
-                ),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: _isLight ? const Color(0xff0f172a) : Colors.white,
-                  padding: const EdgeInsets.symmetric(vertical: 13),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(30),
-                  ),
-                  elevation: 0,
-                ),
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: OutlinedButton.icon(
-                onPressed: playlist.songs.isEmpty
-                    ? null
-                    : () {
-                        final shuffled = [...playlist.songs]..shuffle();
-                        _playPlaylist(shuffled);
-                      },
-                icon: Icon(
-                  PhosphorIconsRegular.shuffle,
-                  size: 18,
-                  color: _textColor,
-                ),
-                label: Text(
-                  'Shuffle',
-                  style: TextStyle(
-                    color: _textColor,
-                    fontWeight: FontWeight.w700,
-                    fontSize: 14,
-                  ),
-                ),
-                style: OutlinedButton.styleFrom(
-                  side: BorderSide(color: _borderColor),
-                  padding: const EdgeInsets.symmetric(vertical: 13),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(30),
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 24),
-        if (_loadingPlaylist) ...[
-          const SizedBox(height: 40),
-          Center(
-            child: Column(
-              children: [
-                const CircularProgressIndicator(),
-                const SizedBox(height: 16),
-                Text(
-                  'Loading playlist songs...',
-                  style: TextStyle(color: _subtextColor),
-                ),
-              ],
-            ),
-          ),
-        ] else if (playlist.songs.isEmpty) ...[
-          const SizedBox(height: 40),
-          Center(
-            child: Text(
-              'No songs available in this playlist',
-              style: TextStyle(color: _subtextColor),
-            ),
-          ),
-        ] else ...[
-          Text(
-            'Tracks (${playlist.songs.length})',
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.w800,
-              color: _textColor,
-            ),
-          ),
-          const SizedBox(height: 10),
-          ...playlist.songs.asMap().entries.map(
-            (entry) => _playlistSongRow(entry.key, entry.value, playlist),
-          ),
-        ],
-      ],
-    );
-  }
-
-  Widget _playlistSongRow(int index, Song song, Playlist playlist) {
-    final isCurrent = _current?.id == song.id;
-    final isLiked = _likedSongs.containsKey(song.id);
-    return InkWell(
-      onTap: () => _playSongForSuggestionMode(song),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 7),
-        child: Row(
-          children: [
-            Container(
-              width: 28,
-              alignment: Alignment.centerLeft,
-              child: isCurrent && _audio.playing
-                  ? Icon(
-                      PhosphorIconsFill.play,
-                      size: 14,
-                      color: _isLight
-                          ? const Color(0xff0f172a)
-                          : Colors.white,
-                    )
-                  : Text(
-                      '${index + 1}',
-                      style: TextStyle(
-                        color: isCurrent ? _textColor : _subtextColor,
-                        fontWeight:
-                            isCurrent ? FontWeight.bold : FontWeight.normal,
-                      ),
-                    ),
-            ),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(
-                AppConstants.songRowThumbnailRadius,
-              ),
-              child: _art(song.artwork, width: 48, height: 48),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    song.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: GoogleFonts.manrope(
-                      fontWeight: FontWeight.w800,
-                      fontSize: 14,
-                      color: isCurrent
-                          ? (_isLight ? const Color(0xff2563eb) : const Color(0xff60a5fa))
-                          : _textColor.withValues(alpha: .9),
-                    ),
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    song.artist,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: _subtextColor,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            if (song.duration > 0)
-              Padding(
-                padding: const EdgeInsets.only(right: 6),
-                child: Text(
-                  _time(Duration(seconds: song.duration)),
-                  style: TextStyle(color: _subtextColor, fontSize: 11),
-                ),
-              ),
-            IconButton(
-              onPressed: () => _toggleLike(song),
-              icon: Icon(
-                isLiked ? PhosphorIconsFill.heart : PhosphorIconsRegular.heart,
-                color: isLiked ? Colors.redAccent : _subtextColor,
-                size: 20,
-              ),
-              tooltip: isLiked ? 'Unlike' : 'Like',
-            ),
-            IconButton(
-              onPressed: () => _showSongOptions(song, playlist.songs),
-              icon: Icon(
-                PhosphorIconsRegular.dotsThreeVertical,
-                size: 20,
-                color: _subtextColor,
-              ),
-              tooltip: 'More options',
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _searchRow(int index, Song song) {
-    final isCurrent = _current?.id == song.id;
-    final isLiked = _likedSongs.containsKey(song.id);
-    return InkWell(
-      onTap: () => _playSongForSuggestionMode(song),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 7),
-        child: Row(
-          children: [
-            Container(
-              width: 28,
-              alignment: Alignment.centerLeft,
-              child: isCurrent && _audio.playing
-                  ? Icon(
-                      PhosphorIconsFill.play,
-                      size: 14,
-                      color: _isLight
-                          ? const Color(0xff0f172a)
-                          : Colors.white,
-                    )
-                  : Text(
-                      '${index + 1}',
-                      style: TextStyle(
-                        color: isCurrent ? _textColor : _subtextColor,
-                        fontWeight:
-                            isCurrent ? FontWeight.bold : FontWeight.normal,
-                      ),
-                    ),
-            ),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(
-                AppConstants.songRowThumbnailRadius,
-              ),
-              child: _art(song.artwork, width: 53, height: 53),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    song.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: GoogleFonts.manrope(
-                      fontWeight: FontWeight.w800,
-                      fontSize: 14,
-                      color: _textColor,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    song.artist,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: _subtextColor,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            IconButton(
-              onPressed: () => _toggleLike(song),
-              icon: Icon(
-                isLiked ? PhosphorIconsFill.heart : PhosphorIconsRegular.heart,
-                color: isLiked ? Colors.redAccent : _subtextColor,
-                size: 20,
-              ),
-              tooltip: isLiked ? 'Unlike' : 'Like',
-            ),
-            IconButton(
-              onPressed: () => _showSongOptions(song, _results),
-              icon: Icon(
-                PhosphorIconsRegular.dotsThreeVertical,
-                size: 20,
-                color: _subtextColor,
-              ),
-              tooltip: 'More options',
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  /* ------------------------------- PLAYER BAR ----------------------------- */
-
-  Widget _playerBar() {
-    final track = _current!;
+  Widget _fallbackArtWidget(double width, double height) {
     return Container(
-      decoration: BoxDecoration(
-        color: _isLight ? Colors.white : _surface,
-        border: Border(top: BorderSide(color: _borderColor)),
-        boxShadow: _isLight
-            ? [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: .06),
-                  blurRadius: 10,
-                  offset: const Offset(0, -3),
-                ),
-              ]
-            : null,
-      ),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: _openFullScreen,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            _progressBar(minHeight: 2),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Row(
-                      children: [
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(6),
-                          child: _art(track.artwork, width: 44, height: 44),
-                        ),
-                        const SizedBox(width: 9),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                track.title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: GoogleFonts.manrope(
-                                  fontWeight: FontWeight.w800,
-                                  fontSize: 13.5,
-                                  color: _textColor,
-                                ),
-                              ),
-                              Text(
-                                track.artist,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  color: _subtextColor,
-                                  fontWeight: FontWeight.w500,
-                                  fontSize: 11,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  IconButton(
-                    onPressed: () => _toggleLike(track),
-                    icon: Icon(
-                      _likedSongs.containsKey(track.id)
-                          ? PhosphorIconsFill.heart
-                          : PhosphorIconsRegular.heart,
-                      size: 20,
-                      color: _likedSongs.containsKey(track.id)
-                          ? Colors.redAccent
-                          : _subtextColor,
-                    ),
-                    tooltip: _likedSongs.containsKey(track.id)
-                        ? 'Unlike'
-                        : 'Like',
-                  ),
-                  IconButton(
-                    onPressed: () => setState(() => _lyricsOpen = !_lyricsOpen),
-                    icon: Icon(
-                      PhosphorIconsRegular.textAa,
-                      size: 20,
-                      color: _lyricsOpen
-                          ? (_isLight ? const Color(0xff0f172a) : Colors.white)
-                          : _subtextColor,
-                    ),
-                    tooltip: 'Lyrics',
-                  ),
-                  IconButton(
-                    onPressed: _previous,
-                    icon: Icon(
-                      PhosphorIconsRegular.skipBack,
-                      size: 20,
-                      color: _textColor,
-                    ),
-                  ),
-                  _buildPlayPauseButton(
-                    iconSize: 34,
-                    spinnerSize: 24,
-                    strokeWidth: 2.4,
-                    color: _textColor,
-                  ),
-                  IconButton(
-                    onPressed: _next,
-                    icon: Icon(
-                      PhosphorIconsRegular.skipForward,
-                      size: 20,
-                      color: _textColor,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
+        width: width,
+        height: height,
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [
+              Color.lerp(_palette.accent, _cardBg, .48)!,
+              _cardBg,
+              Color.lerp(_palette.accent, _bg, .85)!,
+            ],
+          ),
         ),
-      ),
-    );
+        child: FractionallySizedBox(
+          widthFactor: .45,
+          heightFactor: .45,
+          child: FittedBox(
+            child: Icon(
+              PhosphorIconsRegular.vinylRecord,
+              color: _textColor.withValues(alpha: .72),
+            ),
+          ),
+        ),
+      );
   }
 
   Duration? get _currentTrackDuration {
@@ -5875,7 +3802,7 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
             minHeight: minHeight,
             backgroundColor: Colors.transparent,
             valueColor: AlwaysStoppedAnimation(
-              _isLight ? const Color(0xff0f172a) : Colors.white,
+              _style == PlayerStyle.linen && _isLight ? Colors.white : _palette.accent,
             ),
           );
         },
@@ -5884,65 +3811,6 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
   );
 
   /* -------------------------------- LYRICS -------------------------------- */
-
-  Widget _lyricsSheet() => Align(
-    alignment: Alignment.bottomCenter,
-    child: FractionallySizedBox(
-      heightFactor: 0.82,
-      child: GestureDetector(
-        onVerticalDragEnd: (details) {
-          if (details.primaryVelocity != null &&
-              details.primaryVelocity! > 250) {
-            setState(() => _lyricsOpen = false);
-          }
-        },
-        child: Container(
-          decoration: BoxDecoration(
-            color: _sheetBg,
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
-            border: Border(top: BorderSide(color: _borderColor)),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: 0.45),
-                blurRadius: 24,
-                offset: const Offset(0, -6),
-              ),
-            ],
-          ),
-          child: SafeArea(
-            top: false,
-            child: Column(
-              children: [
-                const SizedBox(height: 10),
-                Container(
-                  width: 42,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    color: _isLight ? const Color(0x20000000) : Colors.white24,
-                    borderRadius: BorderRadius.circular(2),
-                  ),
-                ),
-                ListTile(
-                  title: Text(
-                    'Lyrics',
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      color: _textColor,
-                    ),
-                  ),
-                  trailing: IconButton(
-                    onPressed: () => setState(() => _lyricsOpen = false),
-                    icon: Icon(PhosphorIconsRegular.x, color: _textColor),
-                  ),
-                ),
-                Expanded(child: _lyricsBody()),
-              ],
-            ),
-          ),
-        ),
-      ),
-    ),
-  );
 
   Widget _lyricsBody([ScrollController? controller]) {
     return _LyricsAutoScrollView(
@@ -5955,699 +3823,6 @@ class _SonixHomeState extends State<SonixHome> with TickerProviderStateMixin {
       controller: controller,
     );
   }
-
-  /* ------------------------------ FULL SCREEN ----------------------------- */
-Widget _fullScreenView() {
-  final track = _current!;
-  final screenHeight = MediaQuery.sizeOf(context).height;
-  final bottomPadding = MediaQuery.paddingOf(context).bottom;
-  final collapsedHeight = 62.0 + bottomPadding;
-  final maxSheetHeight = screenHeight * 0.78;
-
-  return FutureBuilder<List<Color>>(
-    future: _paletteFor(track),
-    builder: (context, paletteSnapshot) {
-      final colors = _paletteOrDefault(paletteSnapshot);
-      final artworkColor = colors.first;
-      final secondaryColor = colors.length > 1 ? colors[1] : artworkColor;
-      final tertiaryColor = colors.length > 2 ? colors[2] : secondaryColor;
-      return Material(
-        color: _bg,
-        child: Stack(
-          children: [
-            Container(
-              color: _isLight
-                  ? const Color(0xfff8f9fa)
-                  : const ui.Color(0xff080808),
-            ),
-            // YouTube Music-style vertical gradient background.
-            AnimatedBuilder(
-              animation: _gradientAnim,
-              builder: (context, child) {
-                // Very subtle "breathing" drift so the background feels alive.
-                final t = Curves.easeInOut.transform(_gradientAnim.value);
-                final drift = (t - 0.5) * 0.06;
-
-                // Top = artwork color, blended toward the base surface.
-                final topColor = _isLight
-                    ? Color.lerp(artworkColor, Colors.white, 0.25)!
-                    : Color.lerp(artworkColor, Colors.black, 0.10)!;
-
-                // Middle = artwork color heavily darkened.
-                final midColor = _isLight
-                    ? Color.lerp(secondaryColor, Colors.white, 0.55)!
-                    : Color.lerp(artworkColor, Colors.black, 0.62)!;
-
-                // Lower-mid = near-surface tone.
-                final lowColor = _isLight
-                    ? const Color(0xffeef1f5)
-                    : Color.lerp(tertiaryColor, Colors.black, 0.88)!;
-
-                return Container(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      colors: _isLight
-                          ? [topColor, midColor, lowColor, lowColor]
-                          : [
-                              topColor,
-                              midColor,
-                              lowColor,
-                              const ui.Color(0xff080808),
-                            ],
-                      stops: [
-                        0.0,
-                        0.34 + drift,
-                        0.72 + drift,
-                        1.0,
-                      ],
-                    ),
-                  ),
-                );
-              },
-            ),
-            SafeArea(
-              bottom: false,
-              child: Column(
-                children: [
-                  GestureDetector(
-                    behavior: HitTestBehavior.translucent,
-                    onVerticalDragEnd: (details) {
-                      if ((details.primaryVelocity ?? 0) > 200) {
-                        _queueAnim.value = 0.0;
-                        setState(() => _fullScreen = false);
-                      }
-                    },
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(18, 12, 12, 6),
-                      child: Row(
-                        children: [
-                          Icon(
-                            PhosphorIconsRegular.musicNote,
-                            size: 19,
-                            color: _textColor,
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              'Now Playing',
-                              style: TextStyle(
-                                fontWeight: FontWeight.w700,
-                                color: _textColor,
-                              ),
-                            ),
-                          ),
-                          IconButton(
-                            onPressed: () => _toggleLike(track),
-                            icon: Icon(
-                              _likedSongs.containsKey(track.id)
-                                  ? PhosphorIconsFill.heart
-                                  : PhosphorIconsRegular.heart,
-                              color: _likedSongs.containsKey(track.id)
-                                  ? Colors.redAccent
-                                  : _textColor,
-                              size: 22,
-                            ),
-                            tooltip: _likedSongs.containsKey(track.id)
-                                ? 'Unlike'
-                                : 'Like',
-                          ),
-                          IconButton(
-                            onPressed: () => _showSongOptions(track),
-                            icon: Icon(
-                              PhosphorIconsRegular.dotsThreeVertical,
-                              size: 22,
-                              color: _textColor,
-                            ),
-                            tooltip: 'Options',
-                          ),
-                          IconButton(
-                            onPressed: () {
-                              _queueAnim.value = 0.0;
-                              setState(() => _fullScreen = false);
-                            },
-                            icon: Icon(
-                              PhosphorIconsRegular.caretDown,
-                              color: _textColor,
-                            ),
-                            tooltip: 'Minimize player',
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  Container(
-                    margin: const EdgeInsets.symmetric(horizontal: 18),
-                    padding: const EdgeInsets.all(4),
-                    decoration: BoxDecoration(
-                      color: _isLight
-                          ? Colors.black.withValues(alpha: .06)
-                          : Colors.white.withValues(alpha: .08),
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: _fullScreenTab(
-                            icon: PhosphorIconsRegular.disc,
-                            label: 'Player',
-                            active: !_fullScreenLyrics,
-                            onTap: () {
-                              if (_fullScreenPageCtrl.hasClients) {
-                                _fullScreenPageCtrl.animateToPage(
-                                  0,
-                                  duration: const Duration(milliseconds: 300),
-                                  curve: Curves.easeOutCubic,
-                                );
-                              } else {
-                                setState(() => _fullScreenLyrics = false);
-                              }
-                            },
-                          ),
-                        ),
-                        Expanded(
-                          child: _fullScreenTab(
-                            icon: PhosphorIconsRegular.textAa,
-                            label: 'Lyrics',
-                            active: _fullScreenLyrics,
-                            onTap: () {
-                              if (_fullScreenPageCtrl.hasClients) {
-                                _fullScreenPageCtrl.animateToPage(
-                                  1,
-                                  duration: const Duration(milliseconds: 300),
-                                  curve: Curves.easeOutCubic,
-                                );
-                              } else {
-                                setState(() => _fullScreenLyrics = true);
-                              }
-                            },
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Expanded(
-                    child: PageView(
-                      controller: _fullScreenPageCtrl,
-                      physics: const BouncingScrollPhysics(),
-                      onPageChanged: (page) {
-                        setState(() => _fullScreenLyrics = (page == 1));
-                      },
-                      children: [
-                        // Page 0: Fullscreen Player
-                        GestureDetector(
-                          behavior: HitTestBehavior.translucent,
-                          onVerticalDragStart: (_) => _fsVerticalDragDist = 0.0,
-                          onVerticalDragUpdate: (details) {
-                            _fsVerticalDragDist += details.delta.dy;
-                          },
-                          onVerticalDragEnd: (details) {
-                            final v = details.primaryVelocity ?? 0.0;
-                            if (v > 250 || _fsVerticalDragDist > 60) {
-                              _queueAnim.value = 0.0;
-                              setState(() => _fullScreen = false);
-                            } else if (v < -250 || _fsVerticalDragDist < -60) {
-                              _queueAnim.animateTo(1.0, curve: Curves.easeOutCubic);
-                            }
-                            _fsVerticalDragDist = 0.0;
-                          },
-                          child: LayoutBuilder(
-                            builder: (context, constraints) {
-                              final availableHeight = constraints.maxHeight;
-                              final artSize = (availableHeight * 0.36)
-                                  .clamp(160.0, 240.0);
-
-                              return NotificationListener<ScrollNotification>(
-                                onNotification: (notification) {
-                                  if (notification is OverscrollNotification &&
-                                      notification.overscroll < -15) {
-                                    _queueAnim.value = 0.0;
-                                    setState(() => _fullScreen = false);
-                                    return true;
-                                  }
-                                  return false;
-                                },
-                                child: SingleChildScrollView(
-                                  physics: availableHeight < 460
-                                      ? const ClampingScrollPhysics()
-                                      : const NeverScrollableScrollPhysics(),
-                                  child: ConstrainedBox(
-                                    constraints: BoxConstraints(
-                                        minHeight: availableHeight),
-                                    child: Column(
-                                      mainAxisAlignment:
-                                          MainAxisAlignment.center,
-                                      children: [
-                                        SizedBox(
-                                            height: (availableHeight * 0.01)
-                                                .clamp(16.0, 32.0)),
-                                        Center(
-                                          child: Container(
-                                            decoration: BoxDecoration(
-                                              borderRadius:
-                                                  BorderRadius.circular(16),
-                                              boxShadow: [
-                                                BoxShadow(
-                                                  color: _isLight
-                                                      ? artworkColor
-                                                          .withValues(alpha: 0.3)
-                                                      : Colors.black
-                                                          .withValues(alpha: 0.5),
-                                                  blurRadius: 28,
-                                                  offset:
-                                                      const Offset(0, 10),
-                                                ),
-                                              ],
-                                            ),
-                                            child: ClipRRect(
-                                              borderRadius:
-                                                  BorderRadius.circular(16),
-                                              child: _art(
-                                                track.artwork,
-                                                width: artSize,
-                                                height: artSize,
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                        const SizedBox(height: 18),
-                                        Padding(
-                                          padding: const EdgeInsets
-                                              .symmetric(horizontal: 24),
-                                          child: Text(
-                                            track.title,
-                                            textAlign: TextAlign.center,
-                                            maxLines: 2,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: GoogleFonts.manrope(
-                                              fontSize: 22,
-                                              fontWeight: FontWeight.w900,
-                                              color: _textColor,
-                                              letterSpacing: -0.4,
-                                            ),
-                                          ),
-                                        ),
-                                        const SizedBox(height: 6),
-                                        Padding(
-                                          padding: const EdgeInsets
-                                              .symmetric(horizontal: 24),
-                                          child: Text(
-                                            track.artist,
-                                            textAlign: TextAlign.center,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(
-                                              color: _subtextColor,
-                                              fontSize: 15,
-                                            ),
-                                          ),
-                                        ),
-                                        const SizedBox(height: 22),
-                                        _fullScreenSlider(),
-                                        _fullScreenControls(),
-                                        const SizedBox(height: 12),
-                                        SizedBox(height: collapsedHeight + 14),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              );
-                            },
-                          ),
-                        ),
-
-                        // Page 1: Lyrics View
-                        GestureDetector(
-                          behavior: HitTestBehavior.translucent,
-                          onVerticalDragStart: (_) => _fsVerticalDragDist = 0.0,
-                          onVerticalDragUpdate: (details) {
-                            _fsVerticalDragDist += details.delta.dy;
-                          },
-                          onVerticalDragEnd: (details) {
-                            final v = details.primaryVelocity ?? 0.0;
-                            if (v > 250 || _fsVerticalDragDist > 60) {
-                              _queueAnim.value = 0.0;
-                              setState(() => _fullScreen = false);
-                            } else if (v < -250 || _fsVerticalDragDist < -60) {
-                              _queueAnim.animateTo(1.0, curve: Curves.easeOutCubic);
-                            }
-                            _fsVerticalDragDist = 0.0;
-                          },
-                          child: Column(
-                            children: [
-                              Expanded(
-                                child: NotificationListener<ScrollNotification>(
-                                  onNotification: (notification) {
-                                    if (notification is OverscrollNotification) {
-                                      if (notification.overscroll < -15) {
-                                        _queueAnim.value = 0.0;
-                                        setState(() => _fullScreen = false);
-                                        return true;
-                                      } else if (notification.overscroll > 12) {
-                                        _queueAnim.animateTo(1.0, curve: Curves.easeOutCubic);
-                                        return true;
-                                      }
-                                    }
-                                    if (notification is ScrollEndNotification) {
-                                      final v = notification.dragDetails?.primaryVelocity ?? 0.0;
-                                      if (notification.metrics.pixels <= 0 && v > 250) {
-                                        _queueAnim.value = 0.0;
-                                        setState(() => _fullScreen = false);
-                                        return true;
-                                      }
-                                      if ((notification.metrics.pixels >= notification.metrics.maxScrollExtent - 20 ||
-                                              notification.metrics.maxScrollExtent <= 0) &&
-                                          v < -200) {
-                                        _queueAnim.animateTo(1.0, curve: Curves.easeOutCubic);
-                                        return true;
-                                      }
-                                    }
-                                    return false;
-                                  },
-                                  child: _lyricsBody(),
-                                ),
-                              ),
-                              GestureDetector(
-                                behavior: HitTestBehavior.translucent,
-                                onVerticalDragStart: (_) => _fsVerticalDragDist = 0.0,
-                                onVerticalDragUpdate: (details) {
-                                  _fsVerticalDragDist += details.delta.dy;
-                                },
-                                onVerticalDragEnd: (details) {
-                                  final v = details.primaryVelocity ?? 0.0;
-                                  if (v > 250 || _fsVerticalDragDist > 60) {
-                                    _queueAnim.value = 0.0;
-                                    setState(() => _fullScreen = false);
-                                  } else if (v < -250 || _fsVerticalDragDist < -60) {
-                                    _queueAnim.animateTo(1.0, curve: Curves.easeOutCubic);
-                                  }
-                                  _fsVerticalDragDist = 0.0;
-                                },
-                                child: Column(
-                                  children: [
-                                    const SizedBox(height: 22),
-                                    _fullScreenSlider(),
-                                    _fullScreenControls(),
-                                    const SizedBox(height: 12),
-                                    SizedBox(height: collapsedHeight + 14),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            // Bottom-to-top Queue Scroller (YT Music style)
-            AnimatedBuilder(
-              animation: _queueAnim,
-              builder: (context, _) {
-                final animVal = _queueAnim.value;
-                final currentHeight =
-                    ui.lerpDouble(collapsedHeight, maxSheetHeight, animVal)!;
-                final isExpanded = animVal > 0.03;
-
-                return Stack(
-                  children: [
-                    if (isExpanded)
-                      Positioned.fill(
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTap: () => _queueAnim.animateTo(
-                            0.0,
-                            curve: Curves.easeOutCubic,
-                          ),
-                          onVerticalDragUpdate: (details) =>
-                              _onQueueDragUpdate(
-                            details,
-                            collapsedHeight,
-                            maxSheetHeight,
-                          ),
-                          onVerticalDragEnd: _onQueueDragEnd,
-                          child: Container(
-                            color:
-                                Colors.black.withValues(alpha: 0.48 * animVal),
-                          ),
-                        ),
-                      ),
-                    Positioned(
-                      left: 0,
-                      right: 0,
-                      bottom: 0,
-                      height: currentHeight,
-                      child: _buildUpNextSheet(
-                        track: track,
-                        artworkColor: artworkColor,
-                        animVal: animVal,
-                        collapsedHeight: collapsedHeight,
-                        maxHeight: maxSheetHeight,
-                        bottomPadding: bottomPadding,
-                      ),
-                    ),
-                  ],
-                );
-              },
-            ),
-          ],
-        ),
-      );
-    },
-  );
-}
-
-  Widget _fullScreenControls() {
-    final shuffleActive = _isShuffle;
-    final repeatActive = _repeatMode != PlaybackRepeatMode.off;
-    final activeColor =
-        _isLight ? const Color(0xff2563eb) : const Color(0xff60a5fa);
-    final inactiveColor = _textColor.withValues(alpha: 0.50);
-
-    final IconData repeatIcon = switch (_repeatMode) {
-      PlaybackRepeatMode.off => PhosphorIconsRegular.repeat,
-      PlaybackRepeatMode.all => PhosphorIconsRegular.repeat,
-      PlaybackRepeatMode.one => PhosphorIconsRegular.repeatOnce,
-    };
-
-    final String repeatTooltip = switch (_repeatMode) {
-      PlaybackRepeatMode.off => 'Repeat: Off',
-      PlaybackRepeatMode.all => 'Repeat: All',
-      PlaybackRepeatMode.one => 'Repeat: One',
-    };
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 18),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          IconButton(
-            onPressed: _toggleShuffle,
-            splashRadius: 22,
-            icon: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(
-                  PhosphorIconsRegular.shuffle,
-                  size: 22,
-                  color: shuffleActive ? activeColor : inactiveColor,
-                ),
-                const SizedBox(height: 3),
-                Container(
-                  width: 4,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    color: shuffleActive ? activeColor : Colors.transparent,
-                    shape: BoxShape.circle,
-                  ),
-                ),
-              ],
-            ),
-            tooltip: shuffleActive ? 'Shuffle: On' : 'Shuffle: Off',
-          ),
-          IconButton(
-            onPressed: _previous,
-            splashRadius: 26,
-            icon: Icon(
-              PhosphorIconsRegular.skipBack,
-              size: 30,
-              color: _textColor,
-            ),
-            tooltip: 'Previous',
-          ),
-          _buildPlayPauseButton(
-            iconSize: 62,
-            spinnerSize: 50,
-            strokeWidth: 3.0,
-            color: _textColor,
-          ),
-          IconButton(
-            onPressed: _next,
-            splashRadius: 26,
-            icon: Icon(
-              PhosphorIconsRegular.skipForward,
-              size: 30,
-              color: _textColor,
-            ),
-            tooltip: 'Next',
-          ),
-          IconButton(
-            onPressed: _toggleRepeatMode,
-            splashRadius: 22,
-            icon: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(
-                  repeatIcon,
-                  size: 22,
-                  color: repeatActive ? activeColor : inactiveColor,
-                ),
-                const SizedBox(height: 3),
-                Container(
-                  width: 4,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    color: repeatActive ? activeColor : Colors.transparent,
-                    shape: BoxShape.circle,
-                  ),
-                ),
-              ],
-            ),
-            tooltip: repeatTooltip,
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _fullScreenSlider() => StreamBuilder<Duration?>(
-    stream: _audio.durationStream,
-    initialData: _currentTrackDuration,
-    builder: (_, durationSnapshot) {
-      var duration = durationSnapshot.data ?? _currentTrackDuration;
-      if (duration == null || duration == Duration.zero) {
-        if (_current != null && _current!.duration > 0) {
-          duration = Duration(seconds: _current!.duration);
-        }
-      }
-      duration ??= Duration.zero;
-      final maxMs = duration.inMilliseconds.toDouble();
-      return StreamBuilder<Duration>(
-        stream: _audio.positionStream,
-        initialData: _audio.position,
-        builder: (_, positionSnapshot) {
-          final position = positionSnapshot.data ?? _audio.position;
-          final value = maxMs <= 0
-              ? 0.0
-              : position.inMilliseconds.clamp(0, maxMs.toInt()).toDouble();
-          return Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 24),
-            child: Column(
-              children: [
-                SliderTheme(
-                  data: SliderTheme.of(context).copyWith(
-                    activeTrackColor:
-                        _isLight ? const Color(0xff0f172a) : Colors.white,
-                    inactiveTrackColor: _isLight
-                        ? Colors.black.withValues(alpha: 0.12)
-                        : Colors.white.withValues(alpha: 0.24),
-                    thumbColor:
-                        _isLight ? const Color(0xff0f172a) : Colors.white,
-                    overlayColor: _isLight
-                        ? const Color(0x1a0f172a)
-                        : const Color(0x26ffffff),
-                    trackHeight: 3.5,
-                  ),
-                  child: Slider(
-                    value: value,
-                    max: maxMs <= 0 ? 1 : maxMs,
-                    onChanged: maxMs <= 0
-                        ? null
-                        : (v) => _audio.seek(Duration(milliseconds: v.round())),
-                  ),
-                ),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text(
-                      _time(position),
-                      style: TextStyle(
-                        color: _subtextColor,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    Text(
-                      _time(duration!),
-                      style: TextStyle(
-                        color: _subtextColor,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          );
-        },
-      );
-    },
-  );
-
-  Widget _fullScreenTab({
-    required IconData icon,
-    required String label,
-    required bool active,
-    required VoidCallback onTap,
-  }) => InkWell(
-    onTap: onTap,
-    borderRadius: BorderRadius.circular(9),
-    child: Container(
-      padding: const EdgeInsets.symmetric(vertical: 10),
-      decoration: BoxDecoration(
-        color: active
-            ? (_isLight ? Colors.white : Colors.white)
-            : Colors.transparent,
-        borderRadius: BorderRadius.circular(9),
-        boxShadow: active && _isLight
-            ? [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.08),
-                  blurRadius: 4,
-                  offset: const Offset(0, 1),
-                ),
-              ]
-            : null,
-      ),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(
-            icon,
-            size: 17,
-            color: active
-                ? (_isLight ? const Color(0xff0f172a) : _ink)
-                : (_isLight ? const Color(0xff64748b) : Colors.white70),
-          ),
-          const SizedBox(width: 7),
-          Text(
-            label,
-            style: TextStyle(
-              color: active
-                  ? (_isLight ? const Color(0xff0f172a) : _ink)
-                  : (_isLight ? const Color(0xff64748b) : Colors.white70),
-              fontWeight: FontWeight.w700,
-              fontSize: 13,
-            ),
-          ),
-        ],
-      ),
-    ),
-  );
 
   String _time(Duration value) =>
       '${value.inMinutes}:${(value.inSeconds % 60).toString().padLeft(2, '0')}';
@@ -6884,7 +4059,7 @@ Widget _fullScreenView() {
     required double bottomPadding,
   }) {
     final queue = _upcomingQueue;
-    final solidSheetBg = _isLight ? Colors.white : const Color(0xff16161b);
+    final solidSheetBg = _sheetBg;
     final collapsedSheetBg = _isLight
         ? Colors.white.withValues(alpha: 0.62)
         : const Color(0xff141418).withValues(alpha: 0.52);
@@ -7006,8 +4181,7 @@ Widget _fullScreenView() {
     required double bottomPadding,
   }) {
     final bottomInset = bottomPadding * (1.0 - animVal).clamp(0.0, 1.0);
-    final activeColor =
-        _isLight ? const Color(0xff2563eb) : const Color(0xff60a5fa);
+    final activeColor = _palette.accent;
     final shuffleActive = _isShuffle;
     final repeatActive = _repeatMode != PlaybackRepeatMode.off;
 
@@ -7531,7 +4705,7 @@ Widget _fullScreenView() {
                     song.title,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: GoogleFonts.manrope(
+                    style: TextStyle(
                       fontSize: 13.5,
                       fontWeight: FontWeight.w800,
                       color: _textColor,
@@ -7707,230 +4881,48 @@ Widget _fullScreenView() {
   Future<void> _openUserMenu() async {
     final choice = await showModalBottomSheet<String>(
       context: context,
-      backgroundColor: Colors.transparent,
       isScrollControlled: true,
-      builder: (ctx) => SafeArea(
-        top: false,
-        child: Container(
-          padding: EdgeInsets.fromLTRB(
-            20,
-            16,
-            20,
-            16 + MediaQuery.paddingOf(ctx).bottom,
-          ),
-          decoration: BoxDecoration(
-            color: _sheetBg,
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
-            border: Border(top: BorderSide(color: _borderColor)),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 40,
-                height: 4,
+      useSafeArea: true,
+      backgroundColor: _sheetBg,
+      builder: (ctx) {
+        Widget item(String key, String title, IconData icon, Color tint, [int? count]) =>
+            ListTile(
+              leading: Container(
+                width: 42, height: 42, alignment: Alignment.center,
                 decoration: BoxDecoration(
-                  color: _isLight ? const Color(0x20000000) : Colors.white24,
-                  borderRadius: BorderRadius.circular(2),
+                  color: tint.withValues(alpha: .13),
+                  borderRadius: BorderRadius.circular(13),
                 ),
+                child: Icon(icon, color: tint, size: 22),
               ),
-              const SizedBox(height: 18),
-              ListTile(
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 4,
-                  vertical: 4,
-                ),
-                leading: Container(
-                  width: 44,
-                  height: 44,
-                  decoration: BoxDecoration(
-                    color: _isLight
-                        ? const Color(0xfff1f5f9)
-                        : Colors.white.withValues(alpha: .08),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: _borderColor),
-                  ),
-                  child: Icon(
-                    PhosphorIconsFill.heart,
-                    color: _textColor,
-                    size: 22,
-                  ),
-                ),
-                title: Text(
-                  'Liked Songs',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w700,
-                    color: _textColor,
-                  ),
-                ),
-                subtitle: Text(
-                  '${_likedSongs.length} ${_likedSongs.length == 1 ? 'track' : 'tracks'}',
-                  style: TextStyle(fontSize: 12, color: _subtextColor),
-                ),
-                trailing: Icon(
-                  PhosphorIconsRegular.caretRight,
-                  color: _subtextColor,
-                  size: 20,
-                ),
-                onTap: () {
-                  Navigator.of(ctx).pop('liked');
-                },
-              ),
-              ListTile(
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 4,
-                  vertical: 4,
-                ),
-                leading: Container(
-                  width: 44,
-                  height: 44,
-                  decoration: BoxDecoration(
-                    color: _isLight
-                        ? const Color(0xfff1f5f9)
-                        : Colors.white.withValues(alpha: .08),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: _borderColor),
-                  ),
-                  child: Icon(
-                    PhosphorIconsRegular.musicNotes,
-                    color: _textColor,
-                    size: 22,
-                  ),
-                ),
-                title: Text(
-                  'Offline Songs',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w700,
-                    color: _textColor,
-                  ),
-                ),
-                subtitle: Text(
-                  '${_offlineSongs.length} ${_offlineSongs.length == 1 ? 'device track' : 'device tracks'}',
-                  style: TextStyle(fontSize: 12, color: _subtextColor),
-                ),
-                trailing: Icon(
-                  PhosphorIconsRegular.caretRight,
-                  color: _subtextColor,
-                  size: 20,
-                ),
-                onTap: () {
-                  Navigator.of(ctx).pop('offline');
-                },
-              ),
-              ListTile(
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 4,
-                  vertical: 4,
-                ),
-                leading: Container(
-                  width: 44,
-                  height: 44,
-                  decoration: BoxDecoration(
-                    color: _isLight
-                        ? const Color(0xfff1f5f9)
-                        : Colors.white.withValues(alpha: .08),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: _borderColor),
-                  ),
-                  child: Icon(
-                    PhosphorIconsRegular.slidersHorizontal,
-                    color: _eqEnabled ? const Color(0xff3B82F6) : _textColor,
-                    size: 22,
-                  ),
-                ),
-                title: Text(
-                  'Equalizer',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w700,
-                    color: _textColor,
-                  ),
-                ),
-                subtitle: Text(
-                  _eqEnabled ? 'Active · $_eqPreset' : 'Off (Original Audio)',
-                  style: TextStyle(fontSize: 12, color: _subtextColor),
-                ),
-                trailing: Icon(
-                  PhosphorIconsRegular.caretRight,
-                  color: _subtextColor,
-                  size: 20,
-                ),
-                onTap: () {
-                  Navigator.of(ctx).pop('equalizer');
-                },
-              ),
-              ListTile(
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 4,
-                  vertical: 4,
-                ),
-                leading: Container(
-                  width: 44,
-                  height: 44,
-                  decoration: BoxDecoration(
-                    color: _isLight
-                        ? const Color(0xfff1f5f9)
-                        : Colors.white.withValues(alpha: .08),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: _borderColor),
-                  ),
-                  child: Icon(
-                    PhosphorIconsRegular.gearSix,
-                    color: _textColor,
-                    size: 22,
-                  ),
-                ),
-                title: Text(
-                  'Settings',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w700,
-                    color: _textColor,
-                  ),
-                ),
-                subtitle: Text(
-                  'Audio quality, theme & profile preferences',
-                  style: TextStyle(fontSize: 12, color: _subtextColor),
-                ),
-                trailing: Icon(
-                  PhosphorIconsRegular.caretRight,
-                  color: _subtextColor,
-                  size: 20,
-                ),
-                onTap: () {
-                  Navigator.of(ctx).pop('settings');
-                },
-              ),
-            ],
-          ),
-        ),
-      ),
+              title: _line(title, heading: true, size: 16),
+              trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                if (count != null) _line('$count', color: _subtextColor),
+                const SizedBox(width: 10),
+                Icon(PhosphorIconsRegular.caretRight, color: _subtextColor, size: 16),
+              ]),
+              onTap: () => Navigator.pop(ctx, key),
+            );
+        return _MenuSheet(title: 'Your library', children: [
+          item('playlists', 'My Playlists', PhosphorIconsFill.playlist,
+              _isLight ? const Color(0xff7742bd) : const Color(0xffc09aff), _personalPlaylists.length),
+          item('liked', 'Liked Songs', PhosphorIconsFill.heart,
+              _isLight ? const Color(0xffc32855) : const Color(0xffff7996), _likedSongs.length),
+          item('offline', 'Offline Songs', PhosphorIconsFill.folderSimple,
+              _isLight ? const Color(0xff007156) : const Color(0xff72d8b3), _offlineSongs.length),
+          Divider(height: 24, indent: 14, endIndent: 14, color: _borderColor),
+          item('equalizer', 'Equalizer', PhosphorIconsRegular.slidersHorizontal, _textColor),
+          item('settings', 'Settings', PhosphorIconsRegular.gearSix, _textColor),
+        ]);
+      },
     );
-
     if (!mounted) return;
-    if (choice == 'settings') {
-      _openSettings();
-    } else if (choice == 'equalizer') {
-      _openEqualizerSheet();
-    } else if (choice == 'liked') {
-      setState(() {
-        _viewingLikedSongs = true;
-        _viewingOfflineSongs = false;
-        _openedPlaylist = null;
-        _homeMode = false;
-      });
-    } else if (choice == 'offline') {
-      setState(() {
-        _viewingOfflineSongs = true;
-        _viewingLikedSongs = false;
-        _openedPlaylist = null;
-        _homeMode = false;
-      });
-      if (_offlineSongs.isEmpty && !_isScanningOffline) {
-        unawaited(_scanDeviceForAudio(showFeedback: false));
-      }
+    switch (choice) {
+      case 'playlists': _myPlaylists();
+      case 'settings': _openSettings();
+      case 'equalizer': _openEqualizerSheet();
+      case 'liked': _navigate(_Destination.likes);
+      case 'offline': _navigate(_Destination.offline);
     }
   }
 
@@ -7998,14 +4990,13 @@ Widget _fullScreenView() {
   void _openSettings() {
     showModalBottomSheet(
       context: context,
+      useSafeArea: true,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
       builder: (ctx) => _SettingsBottomSheet(
         userProfile: _userProfile,
         currentQuality: _songQuality,
-        currentTheme: _themeMode,
         currentLanguage: _musicLanguage,
-        sleepTimerEndTime: _sleepTimerEndTime,
         getSleepTimerRemaining: () => _sleepTimerRemaining,
         onSaveProfile: (name, age) async {
           final updated = UserProfile(
@@ -8028,19 +5019,7 @@ Widget _fullScreenView() {
         onCancelSleepTimer: () {
           _cancelSleepTimer();
         },
-        onThemeChanged: (theme) async {
-          if (mounted) {
-            setState(() => _themeMode = theme);
-          }
-          widget.onAppThemeChanged?.call(theme);
-          await UserStorage.saveThemeMode(theme);
-        },
-        onQualityChanged: (quality) async {
-          if (mounted) {
-            setState(() => _songQuality = quality);
-          }
-          await UserStorage.saveSongQuality(quality);
-        },
+        onQualityChanged: _changeQuality,
         onLanguageChanged: (lang) async {
           if (mounted) {
             setState(() => _musicLanguage = lang);
@@ -8054,494 +5033,94 @@ Widget _fullScreenView() {
     );
   }
 
-  void _showSongOptions(Song song, [List<Song>? contextQueue]) {
-    final isLiked = _likedSongs.containsKey(song.id);
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: Colors.transparent,
-      isScrollControlled: true,
-      builder: (ctx) => Container(
-        padding: const EdgeInsets.fromLTRB(20, 16, 20, 32),
-        decoration: BoxDecoration(
-          color: _sheetBg,
-          borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
-          border: Border(top: BorderSide(color: _borderColor)),
+  void _playNext(Song song) {
+    if (_current == null) {
+      _playSongForSuggestionMode(song);
+      return;
+    }
+
+    setState(() {
+      // 1. Remove song if already present in upcoming queue
+      _playlistQueue.removeWhere((s) => s.id == song.id && s != _current);
+      _suggestionQueue.removeWhere((s) => s.id == song.id);
+
+      // 2. Clear forward history branch so upcoming queue reflects new top
+      if (_playbackHistoryIndex >= 0 &&
+          _playbackHistoryIndex < _playbackHistory.length - 1) {
+        _playbackHistory.removeRange(
+          _playbackHistoryIndex + 1,
+          _playbackHistory.length,
+        );
+      }
+
+      // 3. Insert at top of queue
+      if (_playbackMode == PlaybackMode.playlist) {
+        final insertIdx = (_playlistQueueIndex + 1).clamp(0, _playlistQueue.length);
+        _playlistQueue.insert(insertIdx, song);
+      } else {
+        _suggestionQueue.insert(0, song);
+      }
+
+      // 4. Invalidate pre-buffered crossfade song
+      _preparedSong = null;
+      _preparedStreamUrl = null;
+      _audio.clearPrepared();
+    });
+
+    if (mounted) {
+      ScaffoldMessenger.of(context).removeCurrentSnackBar();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Playing next: ${song.title}'),
+          behavior: SnackBarBehavior.floating,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+          duration: const Duration(seconds: 2),
         ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 40,
-              height: 4,
-              decoration: BoxDecoration(
-                color: _isLight ? const Color(0x20000000) : Colors.white24,
-                borderRadius: BorderRadius.circular(2),
-              ),
-            ),
-            const SizedBox(height: 18),
-            Row(
-              children: [
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(8),
-                  child: _art(song.artwork, width: 56, height: 56),
-                ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        song.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                          color: _textColor,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        song.artist,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 13, color: _subtextColor),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 20),
-            Divider(color: _dividerColor, height: 1),
-            const SizedBox(height: 10),
-            ListTile(
-              contentPadding: const EdgeInsets.symmetric(horizontal: 4),
-              leading: Icon(
-                isLiked ? PhosphorIconsFill.heart : PhosphorIconsRegular.heart,
-                color: isLiked ? Colors.redAccent : _textColor,
-                size: 24,
-              ),
-              title: Text(
-                isLiked ? 'Remove from Liked Songs' : 'Add to Liked Songs',
-                style: TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w600,
-                  color: isLiked ? Colors.redAccent : _textColor,
-                ),
-              ),
-              onTap: () {
-                Navigator.of(ctx).pop();
-                _toggleLike(song);
-              },
-            ),
-            if (_openedPlaylist != null &&
-                _openedPlaylist!.songs.any((s) => s.id == song.id))
-              ListTile(
-                contentPadding: const EdgeInsets.symmetric(horizontal: 4),
-                leading: const Icon(
-                  PhosphorIconsRegular.trash,
-                  color: Colors.redAccent,
-                  size: 24,
-                ),
-                title: const Text(
-                  'Remove from Playlist',
-                  style: TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w600,
-                    color: Colors.redAccent,
-                  ),
-                ),
-                onTap: () {
-                  Navigator.of(ctx).pop();
-                  setState(() {
-                    _openedPlaylist!.songs.removeWhere((s) => s.id == song.id);
-                  });
-                  _removeFromQueue(song);
-                },
-              ),
-            ListTile(
-              contentPadding: const EdgeInsets.symmetric(horizontal: 4),
-              leading: Icon(
-                PhosphorIconsBold.play,
-                color: _textColor,
-                size: 24,
-              ),
-              title: Text(
-                'Play Song',
-                style: TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w600,
-                  color: _textColor,
-                ),
-              ),
-              onTap: () {
-                Navigator.of(ctx).pop();
-                _playSongForSuggestionMode(song);
-              },
-            ),
-            ListTile(
-              contentPadding: const EdgeInsets.symmetric(horizontal: 4),
-              leading: Icon(
-                PhosphorIconsBold.downloadSimple,
-                color: _textColor,
-                size: 24,
-              ),
-              title: Text(
-                'Download',
-                style: TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w600,
-                  color: _textColor,
-                ),
-              ),
-              subtitle: Text(
-                'Get audio in $_songQuality',
-                style: TextStyle(fontSize: 12, color: _subtextColor),
-              ),
-              onTap: () {
-                Navigator.of(ctx).pop();
-                _download(song);
-              },
-            ),
-            ListTile(
-              contentPadding: const EdgeInsets.symmetric(horizontal: 4),
-              leading: Icon(
-                PhosphorIconsRegular.slidersHorizontal,
-                color: _textColor,
-                size: 24,
-              ),
-              title: Text(
-                'Equalizer',
-                style: TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w600,
-                  color: _textColor,
-                ),
-              ),
-              subtitle: Text(
-                _eqEnabled ? 'Active · $_eqPreset' : 'Off (Original Audio)',
-                style: TextStyle(fontSize: 12, color: _subtextColor),
-              ),
-              trailing: Icon(
-                PhosphorIconsRegular.caretRight,
-                size: 18,
-                color: _subtextColor,
-              ),
-              onTap: () {
-                Navigator.of(ctx).pop();
-                _openEqualizerSheet();
-              },
-            ),
-          ],
-        ),
-      ),
-    );
+      );
+    }
   }
 
-  /* ---------------------------- LIKED SONGS VIEW -------------------------- */
+  void _addToQueue(Song song) {
+    if (_current == null) {
+      _playSongForSuggestionMode(song);
+      return;
+    }
 
-  Widget _likedSongsHeader() => Container(
-    padding: const EdgeInsets.fromLTRB(10, 10, 16, 10),
-    decoration: BoxDecoration(
-      color: _headerBg,
-      border: Border(bottom: BorderSide(color: _borderColor)),
-    ),
-    child: Row(
-      children: [
-        IconButton(
-          icon: Icon(PhosphorIconsRegular.arrowLeft, size: 22, color: _textColor),
-          onPressed: () => setState(() => _viewingLikedSongs = false),
-        ),
-        const SizedBox(width: 4),
-        Expanded(
-          child: Text(
-            'Liked Songs',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.w700,
-              color: _textColor,
-            ),
-          ),
-        ),
-      ],
-    ),
-  );
+    setState(() {
+      // Remove duplicate if already present in upcoming queues
+      _playlistQueue.removeWhere((s) => s.id == song.id && s != _current);
+      _suggestionQueue.removeWhere((s) => s.id == song.id);
 
-  Widget _likedSongsView() {
-    final songs = _likedSongs.values.toList();
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 120),
-      children: [
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Container(
-              width: 130,
-              height: 130,
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(12),
-                gradient: const LinearGradient(
-                  colors: [Color(0xffff416c), Color(0xffff4b2b)],
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                ),
-                boxShadow: [
-                  BoxShadow(
-                    color: const Color(0xffff416c).withValues(alpha: .35),
-                    blurRadius: 18,
-                    offset: const Offset(0, 6),
-                  ),
-                ],
-              ),
-              child: const Center(
-                child: Icon(
-                  PhosphorIconsFill.heart,
-                  color: Colors.white,
-                  size: 64,
-                ),
-              ),
-            ),
-            const SizedBox(width: 16),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Liked Songs',
-                    style: GoogleFonts.manrope(
-                      fontSize: 22,
-                      fontWeight: FontWeight.w900,
-                      color: _textColor,
-                      letterSpacing: -0.4,
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    _userProfile != null && _userProfile!.name.isNotEmpty
-                        ? 'Curated by ${_userProfile!.name}'
-                        : 'Your personal collection',
-                    style: TextStyle(color: _subtextColor, fontSize: 13),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    '${songs.length} ${songs.length == 1 ? 'song' : 'songs'}',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: _subtextColor,
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-                  if (songs.isNotEmpty)
-                    Row(
-                      children: [
-                        ElevatedButton.icon(
-                          onPressed: () {
-                            _playPlaylist(songs);
-                          },
-                          icon: Icon(
-                            PhosphorIconsBold.play,
-                            size: 16,
-                            color: _isLight ? Colors.white : Colors.black,
-                          ),
-                          label: Text(
-                            'Play All',
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w700,
-                              color: _isLight ? Colors.white : Colors.black,
-                            ),
-                          ),
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor:
-                                _isLight ? const Color(0xff0f172a) : Colors.white,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 14,
-                              vertical: 8,
-                            ),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(20),
-                            ),
-                            elevation: 0,
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        IconButton(
-                          onPressed: () {
-                            final shuffled = [...songs]..shuffle();
-                            _playPlaylist(shuffled);
-                          },
-                          icon: Icon(
-                            PhosphorIconsRegular.shuffle,
-                            size: 20,
-                            color: _textColor,
-                          ),
-                          tooltip: 'Shuffle',
-                          style: IconButton.styleFrom(
-                            backgroundColor: _isLight
-                                ? const Color(0xff0f172a).withValues(alpha: .07)
-                                : Colors.white.withValues(alpha: .1),
-                            shape: const CircleBorder(),
-                          ),
-                        ),
-                      ],
-                    ),
-                ],
-              ),
-            ),
-          ],
+      // Add to last of queue
+      if (_playbackMode == PlaybackMode.playlist) {
+        _playlistQueue.add(song);
+      } else {
+        _suggestionQueue.add(song);
+      }
+    });
+
+    if (mounted) {
+      ScaffoldMessenger.of(context).removeCurrentSnackBar();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Added to queue: ${song.title}'),
+          behavior: SnackBarBehavior.floating,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+          duration: const Duration(seconds: 2),
         ),
-        const SizedBox(height: 24),
-        if (songs.isEmpty)
-          Container(
-            padding: const EdgeInsets.symmetric(vertical: 60),
-            child: Column(
-              children: [
-                Icon(
-                  PhosphorIconsRegular.heart,
-                  size: 56,
-                  color: _isLight
-                      ? const Color(0x30000000)
-                      : Colors.white.withValues(alpha: .2),
-                ),
-                const SizedBox(height: 16),
-                Text(
-                  'No Liked Songs Yet',
-                  style: TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.w700,
-                    color: _textColor,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  'Tap the heart icon on any song to save it here permanently.',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: _subtextColor, fontSize: 13),
-                ),
-              ],
-            ),
-          )
-        else ...[
-          Text(
-            'Tracks',
-            style: TextStyle(
-              fontSize: 18,
-              fontWeight: FontWeight.w700,
-              color: _textColor,
-            ),
-          ),
-          const SizedBox(height: 12),
-          ...songs.asMap().entries.map(
-            (entry) => _likedSongRow(entry.key, entry.value, songs),
-          ),
-        ],
-      ],
-    );
+      );
+    }
   }
 
-  Widget _likedSongRow(int index, Song song, List<Song> likedList) {
-    final isCurrent = _current?.id == song.id;
-    final isLiked = _likedSongs.containsKey(song.id);
-    return InkWell(
-      onTap: () => _playSongForSuggestionMode(song),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 7),
-        child: Row(
-          children: [
-            Container(
-              width: 28,
-              alignment: Alignment.centerLeft,
-              child: isCurrent && _audio.playing
-                  ? Icon(
-                      PhosphorIconsFill.play,
-                      size: 14,
-                      color: _isLight
-                          ? const Color(0xff0f172a)
-                          : Colors.white,
-                    )
-                  : Text(
-                      '${index + 1}',
-                      style: TextStyle(
-                        color: isCurrent ? _textColor : _subtextColor,
-                        fontWeight:
-                            isCurrent ? FontWeight.bold : FontWeight.normal,
-                      ),
-                    ),
-            ),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(
-                AppConstants.songRowThumbnailRadius,
-              ),
-              child: _art(song.artwork, width: 48, height: 48),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    song.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: GoogleFonts.manrope(
-                      fontWeight: FontWeight.w800,
-                      fontSize: 14,
-                      color: isCurrent
-                          ? (_isLight ? const Color(0xff2563eb) : const Color(0xff60a5fa))
-                          : _textColor.withValues(alpha: .9),
-                    ),
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    song.artist,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: _subtextColor,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            if (song.duration > 0)
-              Padding(
-                padding: const EdgeInsets.only(right: 6),
-                child: Text(
-                  _time(Duration(seconds: song.duration)),
-                  style: TextStyle(color: _subtextColor, fontSize: 11),
-                ),
-              ),
-            IconButton(
-              onPressed: () => _toggleLike(song),
-              icon: Icon(
-                isLiked ? PhosphorIconsFill.heart : PhosphorIconsRegular.heart,
-                color: isLiked ? Colors.redAccent : _subtextColor,
-                size: 20,
-              ),
-              tooltip: isLiked ? 'Unlike' : 'Like',
-            ),
-            IconButton(
-              onPressed: () => _showSongOptions(song, likedList),
-              icon: Icon(
-                PhosphorIconsRegular.dotsThreeVertical,
-                size: 20,
-                color: _subtextColor,
-              ),
-              tooltip: 'More options',
-            ),
-          ],
-        ),
-      ),
-    );
+  void _removePlaylistTrack(Playlist playlist, Song song) {
+    final remaining = playlist.songs.where((s) => s.id != song.id).toList();
+    if (playlist.isPersonal) {
+      _savePersonal(playlist.withTracks(remaining));
+    } else {
+      setState(() => _openedPlaylist = playlist.copyWith(songs: remaining));
+      _removeFromQueue(song);
+    }
   }
-
-  /* --------------------------- OFFLINE SONGS (DEVICE) ---------------------- */
 
   Future<void> _loadOfflineSongs() async {
     try {
@@ -8802,7 +5381,7 @@ Widget _fullScreenView() {
             Expanded(
               child: Text(
                 'Storage Permission Required',
-                style: GoogleFonts.manrope(
+                style: TextStyle(
                   fontWeight: FontWeight.w800,
                   fontSize: 17,
                   color: _textColor,
@@ -8812,7 +5391,7 @@ Widget _fullScreenView() {
           ],
         ),
         content: Text(
-          'Android requires "All files access" to delete or rename audio files directly on your device storage. Tap "Open Settings" and toggle "Allow access to manage all files" for Sonix.',
+          'Android requires "All files access" to delete or rename audio files directly on your device storage. Tap "Open Settings" and toggle "Allow access to manage all files" for Sonix Music.',
           style: TextStyle(fontSize: 13.5, color: _textColor),
         ),
         actions: [
@@ -8907,12 +5486,19 @@ Widget _fullScreenView() {
         _next();
       } else {
         await _audio.stop();
-        if (mounted) setState(() => _current = null);
+        if (mounted) {
+          _playerProgress.value = 0;
+          setState(() {
+            _fullScreen = false;
+            _current = null;
+          });
+        }
       }
     }
 
     // Remove from in-memory offline songs and queue
     _removeOfflineSong(song);
+    _replacePersonalTrack(song, null);
 
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -9046,6 +5632,7 @@ Widget _fullScreenView() {
       }
     });
 
+    _replacePersonalTrack(song, updatedSong);
     await _saveOfflineSongs();
 
     if (mounted) {
@@ -9068,7 +5655,7 @@ Widget _fullScreenView() {
         actionsOverflowButtonSpacing: 8,
         title: Text(
           'Rename Audio File',
-          style: GoogleFonts.manrope(
+          style: TextStyle(
             fontWeight: FontWeight.w800,
             fontSize: 18,
             color: _textColor,
@@ -9159,7 +5746,7 @@ Widget _fullScreenView() {
             Expanded(
               child: Text(
                 'Delete from Storage',
-                style: GoogleFonts.manrope(
+                style: TextStyle(
                   fontWeight: FontWeight.w800,
                   fontSize: 18,
                   color: _textColor,
@@ -9208,625 +5795,6 @@ Widget _fullScreenView() {
     );
   }
 
-  Widget _offlineSongsHeader() => Container(
-    padding: const EdgeInsets.fromLTRB(10, 10, 16, 10),
-    decoration: BoxDecoration(
-      color: _headerBg,
-      border: Border(bottom: BorderSide(color: _borderColor)),
-    ),
-    child: Row(
-      children: [
-        IconButton(
-          icon: Icon(PhosphorIconsRegular.arrowLeft, size: 22, color: _textColor),
-          onPressed: () => setState(() => _viewingOfflineSongs = false),
-        ),
-        const SizedBox(width: 4),
-        Expanded(
-          child: Text(
-            'Offline Songs',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: GoogleFonts.manrope(
-              fontSize: 17,
-              fontWeight: FontWeight.w800,
-              color: _textColor,
-            ),
-          ),
-        ),
-        IconButton(
-          onPressed: _isScanningOffline ? null : () => _scanDeviceForAudio(showFeedback: true),
-          icon: _isScanningOffline
-              ? SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: _textColor,
-                  ),
-                )
-              : Icon(
-                  PhosphorIconsRegular.arrowsClockwise,
-                  size: 20,
-                  color: _textColor,
-                ),
-          tooltip: 'Scan Device',
-        ),
-        IconButton(
-          onPressed: _importOfflineSongs,
-          icon: Icon(
-            PhosphorIconsRegular.folderPlus,
-            size: 20,
-            color: _textColor,
-          ),
-          tooltip: 'Import Audio Files',
-        ),
-      ],
-    ),
-  );
-
-  Widget _offlineSongsView() {
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 120),
-      children: [
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Container(
-              width: 130,
-              height: 130,
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(12),
-                gradient: const LinearGradient(
-                  colors: [Color(0xff2563eb), Color(0xff1d4ed8)],
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                ),
-                boxShadow: [
-                  BoxShadow(
-                    color: const Color(0xff2563eb).withValues(alpha: .35),
-                    blurRadius: 18,
-                    offset: const Offset(0, 6),
-                  ),
-                ],
-              ),
-              child: const Center(
-                child: Icon(
-                  PhosphorIconsFill.musicNotes,
-                  color: Colors.white,
-                  size: 60,
-                ),
-              ),
-            ),
-            const SizedBox(width: 16),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Offline Songs',
-                    style: TextStyle(
-                      fontSize: 22,
-                      fontWeight: FontWeight.w800,
-                      color: _textColor,
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    'Device audio playlist',
-                    style: TextStyle(color: _subtextColor, fontSize: 13),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    '${_offlineSongs.length} ${_offlineSongs.length == 1 ? 'song' : 'songs'}',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: _subtextColor,
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-                  if (_offlineSongs.isNotEmpty)
-                    Row(
-                      children: [
-                        ElevatedButton.icon(
-                          onPressed: () {
-                            _playPlaylistSong(_offlineSongs, 0);
-                          },
-                          icon: Icon(
-                            PhosphorIconsBold.play,
-                            size: 16,
-                            color: _isLight ? Colors.white : Colors.black,
-                          ),
-                          label: Text(
-                            'Play All',
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w700,
-                              color: _isLight ? Colors.white : Colors.black,
-                            ),
-                          ),
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor:
-                                _isLight ? const Color(0xff0f172a) : Colors.white,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 14,
-                              vertical: 8,
-                            ),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(20),
-                            ),
-                            elevation: 0,
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        IconButton(
-                          onPressed: () {
-                            final shuffled = [..._offlineSongs]..shuffle();
-                            _playPlaylist(shuffled);
-                          },
-                          icon: Icon(
-                            PhosphorIconsRegular.shuffle,
-                            size: 20,
-                            color: _textColor,
-                          ),
-                          tooltip: 'Shuffle',
-                          style: IconButton.styleFrom(
-                            backgroundColor: _isLight
-                                ? const Color(0xff0f172a).withValues(alpha: .07)
-                                : Colors.white.withValues(alpha: .1),
-                            shape: const CircleBorder(),
-                          ),
-                        ),
-                      ],
-                    ),
-                ],
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 16),
-        // Action buttons row (Import & Scan)
-        Row(
-          children: [
-            Expanded(
-              child: OutlinedButton.icon(
-                onPressed: _importOfflineSongs,
-                icon: Icon(PhosphorIconsRegular.folderPlus, size: 16, color: _textColor),
-                label: Text(
-                  'Import Files',
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: _textColor,
-                  ),
-                ),
-                style: OutlinedButton.styleFrom(
-                  side: BorderSide(color: _borderColor),
-                  padding: const EdgeInsets.symmetric(vertical: 10),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: OutlinedButton.icon(
-                onPressed: _isScanningOffline ? null : () => _scanDeviceForAudio(showFeedback: true),
-                icon: _isScanningOffline
-                    ? SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(strokeWidth: 2, color: _textColor),
-                      )
-                    : Icon(PhosphorIconsRegular.arrowsClockwise, size: 16, color: _textColor),
-                label: Text(
-                  _isScanningOffline ? 'Scanning...' : 'Scan Storage',
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: _textColor,
-                  ),
-                ),
-                style: OutlinedButton.styleFrom(
-                  side: BorderSide(color: _borderColor),
-                  padding: const EdgeInsets.symmetric(vertical: 10),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 24),
-        if (_offlineSongs.isEmpty)
-          Container(
-            padding: const EdgeInsets.symmetric(vertical: 60),
-            child: Column(
-              children: [
-                Icon(
-                  PhosphorIconsRegular.musicNotes,
-                  size: 56,
-                  color: _isLight
-                      ? const Color(0x30000000)
-                      : Colors.white.withValues(alpha: .2),
-                ),
-                const SizedBox(height: 16),
-                Text(
-                  'No Offline Songs Found',
-                  style: TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.w700,
-                    color: _textColor,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  'Import audio files from your device to listen offline without internet.',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: _subtextColor, fontSize: 13),
-                ),
-                const SizedBox(height: 20),
-                ElevatedButton.icon(
-                  onPressed: _importOfflineSongs,
-                  icon: const Icon(PhosphorIconsRegular.folderPlus, size: 18),
-                  label: const Text('Import Audio Files'),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: _isLight ? const Color(0xff0f172a) : Colors.white,
-                    foregroundColor: _isLight ? Colors.white : Colors.black,
-                    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(24),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          )
-        else ...[
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(
-                'Tracks (${_offlineSongs.length})',
-                style: TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.w700,
-                  color: _textColor,
-                ),
-              ),
-              Text(
-                'Looping Playlist',
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                  color: const Color(0xff3b82f6),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          ..._offlineSongs.asMap().entries.map(
-            (entry) => _offlineSongRow(entry.key, entry.value, _offlineSongs),
-          ),
-        ],
-      ],
-    );
-  }
-
-  Widget _offlineSongRow(int index, Song song, List<Song> offlineList) {
-    final isCurrent = _current?.id == song.id;
-    final extension = song.streamUrl != null && song.streamUrl!.contains('.')
-        ? song.streamUrl!.split('.').last.toUpperCase()
-        : 'AUDIO';
-    return InkWell(
-      onTap: () => _playPlaylistSong(offlineList, index),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 7),
-        child: Row(
-          children: [
-            Container(
-              width: 28,
-              alignment: Alignment.centerLeft,
-              child: isCurrent && _audio.playing
-                  ? Icon(
-                      PhosphorIconsFill.play,
-                      size: 14,
-                      color: _isLight
-                          ? const Color(0xff0f172a)
-                          : Colors.white,
-                    )
-                  : Text(
-                      '${index + 1}',
-                      style: TextStyle(
-                        color: isCurrent ? _textColor : _subtextColor,
-                        fontWeight:
-                            isCurrent ? FontWeight.bold : FontWeight.normal,
-                      ),
-                    ),
-            ),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(
-                AppConstants.songRowThumbnailRadius,
-              ),
-              child: Container(
-                width: 48,
-                height: 48,
-                decoration: BoxDecoration(
-                  color: _isLight
-                      ? const Color(0xfff1f5f9)
-                      : Colors.white.withValues(alpha: .06),
-                  borderRadius: BorderRadius.circular(
-                    AppConstants.songRowThumbnailRadius,
-                  ),
-                  border: Border.all(color: _borderColor),
-                ),
-                child: Icon(
-                  PhosphorIconsRegular.musicNote,
-                  color: isCurrent
-                      ? const Color(0xff3B82F6)
-                      : _textColor.withValues(alpha: .7),
-                  size: 22,
-                ),
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    song.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: GoogleFonts.manrope(
-                      fontWeight: FontWeight.w800,
-                      fontSize: 14,
-                      color: isCurrent
-                          ? (_isLight ? const Color(0xff2563eb) : const Color(0xff60a5fa))
-                          : _textColor.withValues(alpha: .9),
-                    ),
-                  ),
-                  const SizedBox(height: 3),
-                  Row(
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 5,
-                          vertical: 1.5,
-                        ),
-                        decoration: BoxDecoration(
-                          color: _isLight
-                              ? const Color(0xffe2e8f0)
-                              : Colors.white.withValues(alpha: .08),
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                        child: Text(
-                          extension,
-                          style: TextStyle(
-                            fontSize: 9,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: .5,
-                            color: _subtextColor,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          song.artist,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: _subtextColor,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-            IconButton(
-              onPressed: () {
-                showModalBottomSheet(
-                  context: context,
-                  backgroundColor: _sheetBg,
-                  shape: const RoundedRectangleBorder(
-                    borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-                  ),
-                  builder: (ctx) => SafeArea(
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 16),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          ListTile(
-                            leading: Container(
-                              width: 40,
-                              height: 40,
-                              decoration: BoxDecoration(
-                                color: _isLight
-                                    ? const Color(0xfff1f5f9)
-                                    : Colors.white.withValues(alpha: .08),
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: Icon(
-                                PhosphorIconsRegular.play,
-                                color: _textColor,
-                                size: 20,
-                              ),
-                            ),
-                            title: Text(
-                              'Play Now',
-                              style: TextStyle(
-                                color: _textColor,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            onTap: () {
-                              Navigator.pop(ctx);
-                              _playPlaylistSong(offlineList, index);
-                            },
-                          ),
-                          ListTile(
-                            leading: Container(
-                              width: 40,
-                              height: 40,
-                              decoration: BoxDecoration(
-                                color: _isLight
-                                    ? const Color(0xfff1f5f9)
-                                    : Colors.white.withValues(alpha: .08),
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: Icon(
-                                PhosphorIconsRegular.pencilSimple,
-                                color: const Color(0xff3B82F6),
-                                size: 20,
-                              ),
-                            ),
-                            title: Text(
-                              'Rename File',
-                              style: TextStyle(
-                                color: _textColor,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            subtitle: Text(
-                              'Rename this audio file on device storage',
-                              style: TextStyle(
-                                color: _subtextColor,
-                                fontSize: 11,
-                              ),
-                            ),
-                            onTap: () {
-                              Navigator.pop(ctx);
-                              _showRenameSongDialog(song);
-                            },
-                          ),
-                          ListTile(
-                            leading: Container(
-                              width: 40,
-                              height: 40,
-                              decoration: BoxDecoration(
-                                color: _isLight
-                                    ? const Color(0xfff1f5f9)
-                                    : Colors.white.withValues(alpha: .08),
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: Icon(
-                                PhosphorIconsRegular.minusCircle,
-                                color: _textColor,
-                                size: 20,
-                              ),
-                            ),
-                            title: Text(
-                              'Remove from Offline Playlist',
-                              style: TextStyle(
-                                color: _textColor,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            subtitle: Text(
-                              'Keep file on storage, remove from app playlist',
-                              style: TextStyle(
-                                color: _subtextColor,
-                                fontSize: 11,
-                              ),
-                            ),
-                            onTap: () {
-                              Navigator.pop(ctx);
-                              _removeOfflineSong(song);
-                            },
-                          ),
-                          ListTile(
-                            leading: Container(
-                              width: 40,
-                              height: 40,
-                              decoration: BoxDecoration(
-                                color: Colors.redAccent.withValues(alpha: .12),
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: const Icon(
-                                PhosphorIconsRegular.trash,
-                                color: Colors.redAccent,
-                                size: 20,
-                              ),
-                            ),
-                            title: const Text(
-                              'Delete from Device Storage',
-                              style: TextStyle(
-                                color: Colors.redAccent,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            subtitle: Text(
-                              'Permanently erase file from user device storage',
-                              style: TextStyle(
-                                color: Colors.redAccent.withValues(alpha: .75),
-                                fontSize: 11,
-                              ),
-                            ),
-                            onTap: () {
-                              Navigator.pop(ctx);
-                              _showDeleteFromStorageDialog(song);
-                            },
-                          ),
-                          if (song.streamUrl != null)
-                            ListTile(
-                              leading: Container(
-                                width: 40,
-                                height: 40,
-                                decoration: BoxDecoration(
-                                  color: _isLight
-                                      ? const Color(0xfff1f5f9)
-                                      : Colors.white.withValues(alpha: .08),
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: Icon(
-                                PhosphorIconsRegular.info,
-                                color: _textColor,
-                                size: 20,
-                              ),
-                            ),
-                              title: Text(
-                                'File Location',
-                                style: TextStyle(
-                                  color: _textColor,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              subtitle: Text(
-                                song.streamUrl!,
-                                style: TextStyle(
-                                  color: _subtextColor,
-                                  fontSize: 11,
-                                ),
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                  ),
-                );
-              },
-              icon: Icon(
-                PhosphorIconsRegular.dotsThreeVertical,
-                size: 20,
-                color: _subtextColor,
-              ),
-              tooltip: 'More options',
-            ),
-          ],
-        ),
-      ),
-    );
-  }
 }
 
 /* --------------------------- AUTO-SCROLL LYRICS -------------------------- */
@@ -9965,6 +5933,7 @@ class _LyricsAutoScrollViewState extends State<_LyricsAutoScrollView> {
   }
 
   Widget _buildLyricItem(int i, bool isCurrent, bool isLight) {
+    final style = Appearance.styleOf(context);
     return InkWell(
       key: _getKey(i),
       borderRadius: BorderRadius.circular(12),
@@ -9979,23 +5948,19 @@ class _LyricsAutoScrollViewState extends State<_LyricsAutoScrollView> {
         );
       },
       child: Padding(
-        padding: const EdgeInsets.symmetric(
-          vertical: 10,
-          horizontal: 8,
-        ),
+        padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
         child: AnimatedDefaultTextStyle(
           duration: const Duration(milliseconds: 250),
           curve: Curves.easeOut,
           style: TextStyle(
+            fontFamily: style.font,
             fontSize: AppConstants.lyricsFontSize,
             fontWeight: AppConstants.lyricsFontWeight,
             color: isCurrent
-                ? (isLight
-                    ? const Color(0xff0f172a)
-                    : Colors.white)
-                : (isLight
-                    ? const Color(0x660f172a)
-                    : const Color(0x66ffffff)),
+                ? style.palette(isLight).accent
+                : isCurrent
+                ? (isLight ? const Color(0xff0f172a) : Colors.white)
+                : (isLight ? const Color(0x660f172a) : const Color(0x66ffffff)),
             height: AppConstants.lyricsLineHeight,
           ),
           child: Text(widget.parsedLyrics[i].text),
@@ -10260,1190 +6225,6 @@ class _LyricsAutoScrollViewState extends State<_LyricsAutoScrollView> {
   }
 }
 
-class _GradientCircleBorderPainter extends CustomPainter {
-  final Gradient gradient;
-  final double strokeWidth;
-
-  const _GradientCircleBorderPainter({
-    required this.gradient,
-    this.strokeWidth = 1.5,
-  });
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final rect = Rect.fromLTWH(
-      strokeWidth / 2,
-      strokeWidth / 2,
-      size.width - strokeWidth,
-      size.height - strokeWidth,
-    );
-    final paint = Paint()
-      ..shader = gradient.createShader(rect)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = strokeWidth;
-    canvas.drawOval(rect, paint);
-  }
-
-  @override
-  bool shouldRepaint(covariant _GradientCircleBorderPainter oldDelegate) =>
-      oldDelegate.gradient != gradient || oldDelegate.strokeWidth != strokeWidth;
-}
-
-/* -------------------------------------------------------------------------- */
-/*                           SETTINGS BOTTOM SHEET                            */
-/* -------------------------------------------------------------------------- */
-
-class _SettingsBottomSheet extends StatefulWidget {
-  final UserProfile? userProfile;
-  final String currentQuality;
-  final String currentTheme;
-  final String currentLanguage;
-  final DateTime? sleepTimerEndTime;
-  final Duration? Function() getSleepTimerRemaining;
-  final Future<void> Function(String name, int age) onSaveProfile;
-  final void Function(Duration duration) onSetSleepTimer;
-  final VoidCallback onCancelSleepTimer;
-  final Future<void> Function(String theme) onThemeChanged;
-  final Future<void> Function(String quality) onQualityChanged;
-  final Future<void> Function(String language) onLanguageChanged;
-
-  const _SettingsBottomSheet({
-    required this.userProfile,
-    required this.currentQuality,
-    required this.currentTheme,
-    required this.currentLanguage,
-    required this.sleepTimerEndTime,
-    required this.getSleepTimerRemaining,
-    required this.onSaveProfile,
-    required this.onSetSleepTimer,
-    required this.onCancelSleepTimer,
-    required this.onThemeChanged,
-    required this.onQualityChanged,
-    required this.onLanguageChanged,
-  });
-
-  @override
-  State<_SettingsBottomSheet> createState() => _SettingsBottomSheetState();
-}
-
-class _SettingsBottomSheetState extends State<_SettingsBottomSheet> {
-  late final TextEditingController _nameCtrl;
-  late final TextEditingController _ageCtrl;
-  late final TextEditingController _hoursCtrl;
-  late final TextEditingController _minutesCtrl;
-  late String _selectedQuality;
-  late String _selectedTheme;
-  late String _selectedLanguage;
-  bool _showCustomTimer = false;
-  Timer? _liveTicker;
-  DateTime? _sleepTimerEndTime;
-  bool _isDisposing = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _nameCtrl = TextEditingController(text: widget.userProfile?.name ?? '');
-    _ageCtrl = TextEditingController(
-      text: widget.userProfile?.age != null ? '${widget.userProfile!.age}' : '',
-    );
-    _hoursCtrl = TextEditingController(text: '0');
-    _minutesCtrl = TextEditingController(text: '30');
-    _selectedQuality = widget.currentQuality;
-    _selectedTheme = widget.currentTheme;
-    _selectedLanguage = widget.currentLanguage;
-    _sleepTimerEndTime = widget.sleepTimerEndTime;
-
-    _startLiveTicker();
-  }
-
-  void _startLiveTicker() {
-    _liveTicker?.cancel();
-    if (_sleepTimerEndTime != null) {
-      _liveTicker = Timer.periodic(const Duration(seconds: 1), (_) {
-        if (!mounted || _isDisposing) {
-          _liveTicker?.cancel();
-          return;
-        }
-        if (_sleepTimerEndTime == null) {
-          _liveTicker?.cancel();
-          return;
-        }
-        setState(() {});
-      });
-    }
-  }
-
-  @override
-  void dispose() {
-    _isDisposing = true;
-    _liveTicker?.cancel();
-    _liveTicker = null;
-    _nameCtrl.dispose();
-    _ageCtrl.dispose();
-    _hoursCtrl.dispose();
-    _minutesCtrl.dispose();
-    super.dispose();
-  }
-
-  bool get _isLight => Theme.of(context).brightness == Brightness.light;
-  Color get _sheetBg =>
-      _isLight ? AppConstants.colorLightSurface : const Color(0xff16161b);
-  Color get _textColor => _isLight ? const Color(0xff0f172a) : Colors.white;
-  Color get _subtextColor => _isLight ? const Color(0xff64748b) : _muted;
-  Color get _borderColor =>
-      _isLight ? const Color(0x18000000) : Colors.white12;
-  Color get _cardBg =>
-      _isLight ? const Color(0xfff1f5f9) : Colors.white.withValues(alpha: .06);
-
-  @override
-  Widget build(BuildContext context) {
-    return PopScope(
-      onPopInvokedWithResult: (didPop, result) {
-        if (didPop) {
-          _isDisposing = true;
-          _liveTicker?.cancel();
-          _liveTicker = null;
-        }
-      },
-      child: SafeArea(
-        top: false,
-        child: Padding(
-          padding: EdgeInsets.only(
-            bottom: MediaQuery.of(context).viewInsets.bottom,
-          ),
-          child: Container(
-            constraints: BoxConstraints(
-              maxHeight: MediaQuery.of(context).size.height * 0.85,
-            ),
-            padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
-            decoration: BoxDecoration(
-              color: _sheetBg,
-              borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
-              border: Border(top: BorderSide(color: _borderColor)),
-            ),
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // Handle
-                  Center(
-                    child: Container(
-                      width: 36,
-                      height: 4,
-                      decoration: BoxDecoration(
-                        color: _isLight ? const Color(0x20000000) : Colors.white24,
-                        borderRadius: BorderRadius.circular(2),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-
-                  // Title & Close
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(
-                        'Settings',
-                        style: TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.w800,
-                          color: _textColor,
-                        ),
-                      ),
-                      IconButton(
-                        visualDensity: VisualDensity.compact,
-                        padding: EdgeInsets.zero,
-                        constraints: const BoxConstraints(),
-                        icon: Icon(
-                          PhosphorIconsRegular.x,
-                          size: 20,
-                          color: _subtextColor,
-                        ),
-                        onPressed: () {
-                          _isDisposing = true;
-                          _liveTicker?.cancel();
-                          _liveTicker = null;
-                          Navigator.of(context).pop();
-                        },
-                      ),
-                    ],
-                  ),
-                const SizedBox(height: 16),
-
-                /* ---------------------------------------------------- */
-                /* 1. EDIT PROFILE SECTION                              */
-                /* ---------------------------------------------------- */
-                Row(
-                  children: [
-                    Icon(
-                      PhosphorIconsRegular.userCircle,
-                      size: 18,
-                      color: _isLight ? const Color(0xff334155) : Colors.white70,
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      'PROFILE',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: 0.8,
-                        color: _subtextColor,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                Row(
-                  children: [
-                    Expanded(
-                      flex: 3,
-                      child: SizedBox(
-                        height: 48,
-                        child: TextField(
-                          controller: _nameCtrl,
-                          inputFormatters: const [
-                            UserNameTextInputFormatter(),
-                          ],
-                          style: TextStyle(
-                            color: _textColor,
-                            fontSize: 14,
-                          ),
-                          decoration: InputDecoration(
-                            hintText: 'Your name',
-                            hintStyle: TextStyle(
-                              color: _subtextColor,
-                              fontSize: 13,
-                            ),
-                            prefixIcon: Icon(
-                              PhosphorIconsRegular.user,
-                              size: 18,
-                              color: _subtextColor,
-                            ),
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 14,
-                            ),
-                            filled: true,
-                            fillColor: _cardBg,
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(12),
-                              borderSide: BorderSide.none,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      flex: 1,
-                      child: SizedBox(
-                        height: 48,
-                        child: TextField(
-                          controller: _ageCtrl,
-                          keyboardType: TextInputType.number,
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            color: _textColor,
-                            fontSize: 14,
-                            fontWeight: FontWeight.w600,
-                          ),
-                          decoration: InputDecoration(
-                            hintText: 'Age',
-                            hintStyle: TextStyle(
-                              color: _subtextColor,
-                              fontSize: 13,
-                            ),
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 14,
-                            ),
-                            filled: true,
-                            fillColor: _cardBg,
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(12),
-                              borderSide: BorderSide.none,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: SizedBox(
-                    width: 120,
-                    height: 40,
-                    child: ElevatedButton.icon(
-                      onPressed: () async {
-                        final name = _nameCtrl.text.trim();
-                        final age = int.tryParse(_ageCtrl.text.trim());
-                        if (name.isEmpty) {
-                          if (context.mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: const Text(
-                                  'Please enter your name',
-                                ),
-                                behavior: SnackBarBehavior.floating,
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(10),
-                                ),
-                                duration: const Duration(seconds: 2),
-                              ),
-                            );
-                          }
-                          return;
-                        }
-                        if (name.length < 2) {
-                          if (context.mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: const Text(
-                                  'Name must be at least 2 characters',
-                                ),
-                                behavior: SnackBarBehavior.floating,
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(10),
-                                ),
-                                duration: const Duration(seconds: 2),
-                              ),
-                            );
-                          }
-                          return;
-                        }
-                        final firstName = name.split(RegExp(r'\s+')).first;
-                        if (firstName.length >
-                            AppConstants.maxFirstNameLength) {
-                          if (context.mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text(
-                                  'First name cannot exceed ${AppConstants.maxFirstNameLength} characters',
-                                ),
-                                behavior: SnackBarBehavior.floating,
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(10),
-                                ),
-                                duration: const Duration(seconds: 2),
-                              ),
-                            );
-                          }
-                          return;
-                        }
-                        if (name.length > AppConstants.maxFullNameLength) {
-                          if (context.mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text(
-                                  'Name cannot exceed ${AppConstants.maxFullNameLength} characters',
-                                ),
-                                behavior: SnackBarBehavior.floating,
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(10),
-                                ),
-                                duration: const Duration(seconds: 2),
-                              ),
-                            );
-                          }
-                          return;
-                        }
-                        if (age == null || age < 5 || age > 120) {
-                          if (context.mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: const Text(
-                                  'Please enter a valid age between 5 and 120',
-                                ),
-                                behavior: SnackBarBehavior.floating,
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(10),
-                                ),
-                                duration: const Duration(seconds: 2),
-                              ),
-                            );
-                          }
-                          return;
-                        }
-
-                        await widget.onSaveProfile(name, age);
-                        if (context.mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(
-                              content: const Text(
-                                'Profile saved successfully',
-                              ),
-                              behavior: SnackBarBehavior.floating,
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              duration: const Duration(seconds: 2),
-                            ),
-                          );
-                        }
-                      },
-                      icon: const Icon(
-                        PhosphorIconsBold.check,
-                        size: 15,
-                      ),
-                      label: const Text(
-                        'Save',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w700,
-                          fontSize: 13,
-                        ),
-                      ),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor:
-                            _isLight ? const Color(0xff0f172a) : Colors.white,
-                        foregroundColor:
-                            _isLight ? Colors.white : Colors.black,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        elevation: 0,
-                      ),
-                    ),
-                  ),
-                ),
-
-                /* ---------------------------------------------------- */
-                /* 2. SLEEP TIMER SECTION (15m, 30m, 1h Presets)        */
-                /* ---------------------------------------------------- */
-                const SizedBox(height: 18),
-                Divider(color: _borderColor, height: 1),
-                const SizedBox(height: 16),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Row(
-                      children: [
-                        Icon(
-                          PhosphorIconsRegular.moonStars,
-                          size: 18,
-                          color: _isLight ? const Color(0xff334155) : Colors.white70,
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          'SLEEP TIMER',
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: 0.8,
-                            color: _subtextColor,
-                          ),
-                        ),
-                      ],
-                    ),
-                    if (_sleepTimerEndTime != null)
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 4,
-                        ),
-                        decoration: BoxDecoration(
-                          color: Colors.indigoAccent.withValues(
-                            alpha: .2,
-                          ),
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(
-                            color: Colors.indigoAccent.withValues(
-                              alpha: .4,
-                            ),
-                          ),
-                        ),
-                        child: Text(
-                          () {
-                            final rem = widget.getSleepTimerRemaining() ??
-                                Duration.zero;
-                            final h = rem.inHours;
-                            final m = rem.inMinutes % 60;
-                            final s = rem.inSeconds % 60;
-                            if (h > 0) return '${h}h ${m}m ${s}s left';
-                            return '${m}m ${s}s left';
-                          }(),
-                          style: const TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
-                            color: Colors.indigoAccent,
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                if (_sleepTimerEndTime != null)
-                  Container(
-                    height: 44,
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    decoration: BoxDecoration(
-                      color: _cardBg,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: _borderColor),
-                    ),
-                    child: Row(
-                      children: [
-                        const Icon(
-                          PhosphorIconsRegular.clockCountdown,
-                          size: 18,
-                          color: Colors.indigoAccent,
-                        ),
-                        const SizedBox(width: 10),
-                        Text(
-                          'Timer running',
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            color: _textColor,
-                          ),
-                        ),
-                        const Spacer(),
-                        GestureDetector(
-                          onTap: () {
-                            widget.onCancelSleepTimer();
-                            _liveTicker?.cancel();
-                            _liveTicker = null;
-                            setState(() => _sleepTimerEndTime = null);
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: const Text(
-                                  'Sleep timer turned off',
-                                ),
-                                behavior: SnackBarBehavior.floating,
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(10),
-                                ),
-                                duration: const Duration(seconds: 2),
-                              ),
-                            );
-                          },
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 6,
-                            ),
-                            decoration: BoxDecoration(
-                              color: Colors.redAccent.withValues(
-                                alpha: .15,
-                              ),
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(
-                                color: Colors.redAccent.withValues(
-                                  alpha: .4,
-                                ),
-                              ),
-                            ),
-                            child: const Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  PhosphorIconsRegular.xCircle,
-                                  size: 14,
-                                  color: Colors.redAccent,
-                                ),
-                                SizedBox(width: 4),
-                                Text(
-                                  'Cancel',
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.w700,
-                                    color: Colors.redAccent,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  )
-                else ...[
-                  Row(
-                    children: [
-                      for (final p in [
-                        {'label': '15m', 'sec': 15 * 60},
-                        {'label': '30m', 'sec': 30 * 60},
-                        {'label': '1h', 'sec': 60 * 60},
-                      ])
-                        Expanded(
-                          child: GestureDetector(
-                            onTap: () {
-                              final dur = Duration(seconds: p['sec'] as int);
-                              widget.onSetSleepTimer(dur);
-                              setState(() {
-                                _sleepTimerEndTime = DateTime.now().add(dur);
-                              });
-                              _startLiveTicker();
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(
-                                  content: Text(
-                                    'Sleep timer set for ${p['label']}',
-                                  ),
-                                  behavior: SnackBarBehavior.floating,
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(
-                                      10,
-                                    ),
-                                  ),
-                                  duration: const Duration(seconds: 2),
-                                ),
-                              );
-                            },
-                            child: Container(
-                              height: 44,
-                              margin: const EdgeInsets.symmetric(
-                                horizontal: 3,
-                              ),
-                              decoration: BoxDecoration(
-                                color: _cardBg,
-                                borderRadius: BorderRadius.circular(10),
-                                border: Border.all(color: _borderColor),
-                              ),
-                              alignment: Alignment.center,
-                              child: Text(
-                                p['label'] as String,
-                                style: TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w700,
-                                  color: _textColor,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      GestureDetector(
-                        onTap: () {
-                          setState(
-                            () => _showCustomTimer = !_showCustomTimer,
-                          );
-                        },
-                        child: Container(
-                          height: 44,
-                          margin: const EdgeInsets.only(left: 3),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                          ),
-                          decoration: BoxDecoration(
-                            color: _showCustomTimer
-                                ? (_isLight
-                                    ? const Color(0xffe2e8f0)
-                                    : Colors.white.withValues(alpha: .18))
-                                : _cardBg,
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(
-                              color: _showCustomTimer
-                                  ? (_isLight
-                                      ? const Color(0xff94a3b8)
-                                      : Colors.white54)
-                                  : _borderColor,
-                            ),
-                          ),
-                          alignment: Alignment.center,
-                          child: Icon(
-                            PhosphorIconsRegular.sliders,
-                            size: 18,
-                            color: _isLight
-                                ? const Color(0xff334155)
-                                : Colors.white70,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  if (_showCustomTimer) ...[
-                    const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: SizedBox(
-                            height: 44,
-                            child: TextField(
-                              controller: _hoursCtrl,
-                              keyboardType: TextInputType.number,
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                color: _textColor,
-                                fontSize: 14,
-                                fontWeight: FontWeight.w600,
-                              ),
-                              decoration: InputDecoration(
-                                hintText: 'Hours',
-                                hintStyle: TextStyle(
-                                  color: _subtextColor,
-                                  fontSize: 12,
-                                ),
-                                suffixText: 'h',
-                                suffixStyle: TextStyle(
-                                  color: _subtextColor,
-                                  fontSize: 12,
-                                ),
-                                contentPadding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                  vertical: 12,
-                                ),
-                                filled: true,
-                                fillColor: _cardBg,
-                                border: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(10),
-                                  borderSide: BorderSide.none,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: SizedBox(
-                            height: 44,
-                            child: TextField(
-                              controller: _minutesCtrl,
-                              keyboardType: TextInputType.number,
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                color: _textColor,
-                                fontSize: 14,
-                                fontWeight: FontWeight.w600,
-                              ),
-                              decoration: InputDecoration(
-                                hintText: 'Mins',
-                                hintStyle: TextStyle(
-                                  color: _subtextColor,
-                                  fontSize: 12,
-                                ),
-                                suffixText: 'm',
-                                suffixStyle: TextStyle(
-                                  color: _subtextColor,
-                                  fontSize: 12,
-                                ),
-                                contentPadding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                  vertical: 12,
-                                ),
-                                filled: true,
-                                fillColor: _cardBg,
-                                border: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(10),
-                                  borderSide: BorderSide.none,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        GestureDetector(
-                          onTap: () {
-                            final h = int.tryParse(_hoursCtrl.text.trim()) ?? 0;
-                            final m = int.tryParse(_minutesCtrl.text.trim()) ?? 0;
-                            final total = (h * 3600) + (m * 60);
-                            if (total > 0) {
-                              final dur = Duration(seconds: total);
-                              widget.onSetSleepTimer(dur);
-                              setState(() {
-                                _sleepTimerEndTime = DateTime.now().add(dur);
-                                _showCustomTimer = false;
-                              });
-                              _startLiveTicker();
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(
-                                  content: Text(
-                                    'Sleep timer set for ${h > 0 ? '$h hr ' : ''}$m min',
-                                  ),
-                                  behavior: SnackBarBehavior.floating,
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(
-                                      10,
-                                    ),
-                                  ),
-                                  duration: const Duration(seconds: 2),
-                                ),
-                              );
-                            }
-                          },
-                          child: Container(
-                            height: 44,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 16,
-                            ),
-                            decoration: BoxDecoration(
-                              color: _isLight
-                                  ? const Color(0xff0f172a)
-                                  : Colors.white,
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            alignment: Alignment.center,
-                            child: Text(
-                              'Set',
-                              style: TextStyle(
-                                color: _isLight ? Colors.white : Colors.black,
-                                fontWeight: FontWeight.w700,
-                                fontSize: 13,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ],
-
-                /* ---------------------------------------------------- */
-                /* 3. MUSIC LANGUAGE PREFERENCE (English / Hindi)       */
-                /* ---------------------------------------------------- */
-                const SizedBox(height: 18),
-                Divider(color: _borderColor, height: 1),
-                const SizedBox(height: 16),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Row(
-                      children: [
-                        Icon(
-                          PhosphorIconsRegular.translate,
-                          size: 18,
-                          color: _isLight ? const Color(0xff334155) : Colors.white70,
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          'MUSIC LANGUAGE',
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: 0.8,
-                            color: _subtextColor,
-                          ),
-                        ),
-                      ],
-                    ),
-                    Text(
-                      _selectedLanguage,
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w700,
-                        color: _isLight ? const Color(0xff334155) : Colors.white70,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                Row(
-                  children: [
-                    for (final lang in ['English', 'Hindi'])
-                      Expanded(
-                        child: GestureDetector(
-                          onTap: () async {
-                            setState(() => _selectedLanguage = lang);
-                            await widget.onLanguageChanged(lang);
-                          },
-                          child: Container(
-                            height: 46,
-                            margin: const EdgeInsets.symmetric(horizontal: 4),
-                            decoration: BoxDecoration(
-                              color: _selectedLanguage.toLowerCase() ==
-                                      lang.toLowerCase()
-                                  ? (_isLight
-                                      ? const Color(0xff0f172a)
-                                      : Colors.white)
-                                  : _cardBg,
-                              borderRadius: BorderRadius.circular(10),
-                              border: Border.all(
-                                color: _selectedLanguage.toLowerCase() ==
-                                        lang.toLowerCase()
-                                    ? (_isLight
-                                        ? const Color(0xff0f172a)
-                                        : Colors.white)
-                                    : _borderColor,
-                              ),
-                            ),
-                            alignment: Alignment.center,
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Icon(
-                                  PhosphorIconsRegular.translate,
-                                  size: 16,
-                                  color: _selectedLanguage.toLowerCase() ==
-                                          lang.toLowerCase()
-                                      ? (_isLight
-                                          ? Colors.white
-                                          : Colors.black)
-                                      : _subtextColor,
-                                ),
-                                const SizedBox(width: 8),
-                                Text(
-                                  lang,
-                                  style: TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w700,
-                                    color: _selectedLanguage.toLowerCase() ==
-                                            lang.toLowerCase()
-                                        ? (_isLight
-                                            ? Colors.white
-                                            : Colors.black)
-                                        : _textColor,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-
-                /* ---------------------------------------------------- */
-                /* 4. THEME SECTION (System, Dark, Light 3-way Switch)  */
-                /* ---------------------------------------------------- */
-                const SizedBox(height: 18),
-                Divider(color: _borderColor, height: 1),
-                const SizedBox(height: 16),
-                Row(
-                  children: [
-                    Icon(
-                      PhosphorIconsRegular.paintBrushBroad,
-                      size: 18,
-                      color: _isLight ? const Color(0xff334155) : Colors.white70,
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      'THEME',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: 0.8,
-                        color: _subtextColor,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                Container(
-                  height: 44,
-                  padding: const EdgeInsets.all(4),
-                  decoration: BoxDecoration(
-                    color: _cardBg,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: _borderColor),
-                  ),
-                  child: Row(
-                    children: [
-                      for (final opt in [
-                        {
-                          'val': 'system',
-                          'label': 'System',
-                          'icon': PhosphorIconsRegular.deviceMobile,
-                          'iconFill': PhosphorIconsFill.deviceMobile,
-                        },
-                        {
-                          'val': 'dark',
-                          'label': 'Dark',
-                          'icon': PhosphorIconsRegular.moon,
-                          'iconFill': PhosphorIconsFill.moon,
-                        },
-                        {
-                          'val': 'light',
-                          'label': 'Light',
-                          'icon': PhosphorIconsRegular.sun,
-                          'iconFill': PhosphorIconsFill.sun,
-                        },
-                      ])
-                        Expanded(
-                          child: GestureDetector(
-                            onTap: () async {
-                              final mode = opt['val'] as String;
-                              setState(() => _selectedTheme = mode);
-                              await widget.onThemeChanged(mode);
-                            },
-                            child: AnimatedContainer(
-                              duration: const Duration(milliseconds: 200),
-                              decoration: BoxDecoration(
-                                color: _selectedTheme == opt['val']
-                                    ? (_isLight
-                                        ? Colors.white
-                                        : Colors.white.withValues(alpha: .18))
-                                    : Colors.transparent,
-                                borderRadius: BorderRadius.circular(8),
-                                boxShadow: _selectedTheme == opt['val'] && _isLight
-                                    ? [
-                                        BoxShadow(
-                                          color: Colors.black.withValues(alpha: .06),
-                                          blurRadius: 4,
-                                          offset: const Offset(0, 1),
-                                        ),
-                                      ]
-                                    : null,
-                              ),
-                              alignment: Alignment.center,
-                              child: Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  Icon(
-                                    _selectedTheme == opt['val']
-                                        ? (opt['iconFill'] as IconData)
-                                        : (opt['icon'] as IconData),
-                                    size: 16,
-                                    color: _selectedTheme == opt['val']
-                                        ? (_isLight
-                                            ? const Color(0xff0f172a)
-                                            : Colors.white)
-                                        : _subtextColor,
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Text(
-                                    opt['label'] as String,
-                                    style: TextStyle(
-                                      fontSize: 12.5,
-                                      fontWeight: _selectedTheme == opt['val']
-                                          ? FontWeight.w700
-                                          : FontWeight.w500,
-                                      color: _selectedTheme == opt['val']
-                                          ? (_isLight
-                                              ? const Color(0xff0f172a)
-                                              : Colors.white)
-                                          : _subtextColor,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-
-                /* ---------------------------------------------------- */
-                /* 5. AUDIO QUALITY SECTION                             */
-                /* ---------------------------------------------------- */
-                const SizedBox(height: 18),
-                Divider(color: _borderColor, height: 1),
-                const SizedBox(height: 16),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Row(
-                      children: [
-                        Icon(
-                          PhosphorIconsRegular.waveform,
-                          size: 18,
-                          color: _isLight ? const Color(0xff334155) : Colors.white70,
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          'AUDIO QUALITY',
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: 0.8,
-                            color: _subtextColor,
-                          ),
-                        ),
-                      ],
-                    ),
-                    Text(
-                      _selectedQuality == '320kbps'
-                          ? 'HD 320 kbps'
-                          : _selectedQuality,
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w700,
-                        color: _isLight
-                            ? const Color(0xff334155)
-                            : Colors.white70,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                Row(
-                  children: [
-                    for (final opt in [
-                      {'val': '320kbps', 'label': '320k', 'sub': 'Best'},
-                      {'val': '160kbps', 'label': '160k', 'sub': 'High'},
-                      {'val': '96kbps', 'label': '96k', 'sub': 'Saver'},
-                      {'val': '48kbps', 'label': '48k', 'sub': 'Low'},
-                    ])
-                      Expanded(
-                        child: GestureDetector(
-                          onTap: () async {
-                            setState(() => _selectedQuality = opt['val']!);
-                            await widget.onQualityChanged(opt['val']!);
-                          },
-                          child: Container(
-                            height: 52,
-                            margin: const EdgeInsets.symmetric(
-                              horizontal: 3,
-                            ),
-                            decoration: BoxDecoration(
-                              color: _selectedQuality == opt['val']
-                                  ? (_isLight
-                                      ? const Color(0xff0f172a)
-                                      : Colors.white)
-                                  : _cardBg,
-                              borderRadius: BorderRadius.circular(10),
-                              border: Border.all(
-                                color: _selectedQuality == opt['val']
-                                    ? (_isLight
-                                        ? const Color(0xff0f172a)
-                                        : Colors.white)
-                                    : _borderColor,
-                              ),
-                            ),
-                            child: Column(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Text(
-                                  opt['label']!,
-                                  style: TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w800,
-                                    color: _selectedQuality == opt['val']
-                                        ? (_isLight
-                                            ? Colors.white
-                                            : Colors.black)
-                                        : _textColor,
-                                  ),
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  opt['sub']!,
-                                  style: TextStyle(
-                                    fontSize: 10.5,
-                                    fontWeight: FontWeight.w600,
-                                    color: _selectedQuality == opt['val']
-                                        ? (_isLight
-                                            ? Colors.white70
-                                            : Colors.black87)
-                                        : _subtextColor,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-
-                // Bottom spacing
-                SizedBox(
-                  height: math.max(
-                        MediaQuery.paddingOf(context).bottom,
-                        16.0,
-                      ) +
-                      8.0,
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    ),
-  );
-}
-}
-
 /* -------------------------------------------------------------------------- */
 /*                            EQUALIZER BOTTOM SHEET                          */
 /* -------------------------------------------------------------------------- */
@@ -11476,34 +6257,32 @@ class _EqualizerBottomSheet extends StatefulWidget {
 
 class _EqualizerBottomSheetState extends State<_EqualizerBottomSheet> {
   // Theme-aware audio equalizer design tokens
+  PlayerStyle get _style => Appearance.styleOf(context);
+  PlayerPalette get _palette => _style.palette(_isLight);
   bool get _isLight => Theme.of(context).brightness == Brightness.light;
 
-  Color get _sheetBg =>
-      _isLight ? AppConstants.colorLightSurface : const Color(0xff121212);
-  Color get _cardBg =>
-      _isLight ? const Color(0xffF8FAFC) : const Color(0xff1A1A1A);
+  Color get _sheetBg => _palette.background;
+  Color get _cardBg => _palette.surface;
   Color get _elevatedBg =>
       _isLight ? const Color(0xffF1F5F9) : const Color(0xff222222);
   Color get _accent =>
       _isLight ? const Color(0xff0F172A) : const Color(0xffB0B0B0);
   Color get _accentSoft =>
       _isLight ? const Color(0xffF1F5F9) : const Color(0xff2E2E2E);
-  Color get _textColor =>
-      _isLight ? const Color(0xff0F172A) : const Color(0xffF2F2F2);
-  Color get _secondaryText =>
-      _isLight ? const Color(0xff64748B) : const Color(0xffA1A1A1);
+  Color get _textColor => _palette.ink;
+  Color get _secondaryText => _palette.secondary;
   Color get _mutedText =>
       _isLight ? const Color(0xff94A3B8) : const Color(0xff6E6E6E);
-  Color get _borderColor =>
-      _isLight ? const Color(0xffE2E8F0) : const Color(0xff2A2A2A);
+  Color get _borderColor => _palette.edge;
   Color get _sliderInactive =>
       _isLight ? const Color(0xffCBD5E1) : const Color(0xff3A3A3A);
   Color get _posEqColor =>
       _isLight ? const Color(0xff0F172A) : const Color(0xffD4D4D4);
   Color get _negEqColor =>
       _isLight ? const Color(0xff64748B) : const Color(0xff8A8A8A);
-  static const _activeBlue = Color(0xff3B82F6);
-
+  String get _eqFont => _style.font;
+  Color get _activeAccent =>
+      _palette.accent;
 
   late bool _enabled;
   late String _preset;
@@ -11698,7 +6477,8 @@ class _EqualizerBottomSheetState extends State<_EqualizerBottomSheet> {
                         children: [
                           Text(
                             'Equalizer',
-                            style: GoogleFonts.poppins(
+                            style: TextStyle(
+                              fontFamily: _eqFont,
                               fontSize: 18,
                               fontWeight: FontWeight.w600,
                               color: _textColor,
@@ -11708,10 +6488,11 @@ class _EqualizerBottomSheetState extends State<_EqualizerBottomSheet> {
                           const SizedBox(height: 2),
                           AnimatedDefaultTextStyle(
                             duration: const Duration(milliseconds: 140),
-                            style: GoogleFonts.poppins(
+                            style: TextStyle(
+                              fontFamily: _eqFont,
                               fontSize: 12,
                               fontWeight: FontWeight.w400,
-                              color: _enabled ? _activeBlue : _secondaryText,
+                              color: _enabled ? _activeAccent : _secondaryText,
                             ),
                             child: Text(
                               _enabled
@@ -11726,7 +6507,7 @@ class _EqualizerBottomSheetState extends State<_EqualizerBottomSheet> {
                       scale: 0.88,
                       child: Switch.adaptive(
                         value: _enabled,
-                        activeTrackColor: _activeBlue,
+                        activeTrackColor: _activeAccent,
                         activeThumbColor: Colors.white,
                         inactiveTrackColor: _borderColor,
                         inactiveThumbColor: _mutedText,
@@ -11746,7 +6527,8 @@ class _EqualizerBottomSheetState extends State<_EqualizerBottomSheet> {
                   children: [
                     Text(
                       'PRESETS',
-                      style: GoogleFonts.poppins(
+                      style: TextStyle(
+                        fontFamily: _eqFont,
                         fontSize: 11,
                         fontWeight: FontWeight.w600,
                         letterSpacing: 1.0,
@@ -11767,7 +6549,8 @@ class _EqualizerBottomSheetState extends State<_EqualizerBottomSheet> {
                           const SizedBox(width: 4),
                           Text(
                             'Reset to Flat',
-                            style: GoogleFonts.poppins(
+                            style: TextStyle(
+                              fontFamily: _eqFont,
                               fontSize: 11.5,
                               fontWeight: FontWeight.w500,
                               color: _secondaryText,
@@ -11803,7 +6586,7 @@ class _EqualizerBottomSheetState extends State<_EqualizerBottomSheet> {
                           vertical: 6,
                         ),
                         decoration: BoxDecoration(
-                          color: isSel ? _activeBlue : _elevatedBg,
+                          color: isSel ? _activeAccent : _elevatedBg,
                           borderRadius: BorderRadius.circular(20),
                           border: isSel
                               ? null
@@ -11812,11 +6595,12 @@ class _EqualizerBottomSheetState extends State<_EqualizerBottomSheet> {
                         child: Center(
                           child: Text(
                             name,
-                            style: GoogleFonts.poppins(
+                            style: TextStyle(
+                              fontFamily: _eqFont,
                               fontSize: 12,
                               fontWeight:
                                   isSel ? FontWeight.w600 : FontWeight.w500,
-                              color: isSel ? Colors.white : _secondaryText,
+                              color: isSel ? _palette.onAccent : _secondaryText,
                             ),
                           ),
                         ),
@@ -11848,7 +6632,8 @@ class _EqualizerBottomSheetState extends State<_EqualizerBottomSheet> {
                           children: [
                             Text(
                               '+${_maxDb.round()} dB',
-                              style: GoogleFonts.poppins(
+                              style: TextStyle(
+                                fontFamily: _eqFont,
                                 fontSize: 10,
                                 fontWeight: FontWeight.w500,
                                 color: _mutedText,
@@ -11856,7 +6641,8 @@ class _EqualizerBottomSheetState extends State<_EqualizerBottomSheet> {
                             ),
                             Text(
                               '0 dB',
-                              style: GoogleFonts.poppins(
+                              style: TextStyle(
+                                fontFamily: _eqFont,
                                 fontSize: 10,
                                 fontWeight: FontWeight.w500,
                                 color: _mutedText,
@@ -11864,7 +6650,8 @@ class _EqualizerBottomSheetState extends State<_EqualizerBottomSheet> {
                             ),
                             Text(
                               '${_minDb.round()} dB',
-                              style: GoogleFonts.poppins(
+                              style: TextStyle(
+                                fontFamily: _eqFont,
                                 fontSize: 10,
                                 fontWeight: FontWeight.w500,
                                 color: _mutedText,
@@ -11901,7 +6688,8 @@ class _EqualizerBottomSheetState extends State<_EqualizerBottomSheet> {
                                     // dB label above slider
                                     Text(
                                       text,
-                                      style: GoogleFonts.poppins(
+                                      style: TextStyle(
+                                        fontFamily: _eqFont,
                                         fontSize: 10.5,
                                         fontWeight: FontWeight.w600,
                                         color: color,
@@ -11938,11 +6726,11 @@ class _EqualizerBottomSheetState extends State<_EqualizerBottomSheet> {
                                                     const RoundSliderOverlayShape(
                                                   overlayRadius: 12,
                                                 ),
-                                                activeTrackColor: _activeBlue,
+                                                activeTrackColor: _activeAccent,
                                                 inactiveTrackColor:
                                                     _sliderInactive,
-                                                thumbColor: _activeBlue,
-                                                overlayColor: _activeBlue
+                                                thumbColor: _activeAccent,
+                                                overlayColor: _activeAccent
                                                     .withValues(alpha: 0.16),
                                               ),
                                               child: Slider(
@@ -11983,7 +6771,8 @@ class _EqualizerBottomSheetState extends State<_EqualizerBottomSheet> {
                                       ),
                                       child: Text(
                                         freqLabel,
-                                        style: GoogleFonts.poppins(
+                                        style: TextStyle(
+                                          fontFamily: _eqFont,
                                           fontSize: 10,
                                           fontWeight: FontWeight.w500,
                                           color: _secondaryText,
@@ -12043,7 +6832,8 @@ class _EqualizerBottomSheetState extends State<_EqualizerBottomSheet> {
                                 children: [
                                   Text(
                                     'Bass Boost',
-                                    style: GoogleFonts.poppins(
+                                    style: TextStyle(
+                                      fontFamily: _eqFont,
                                       fontSize: 14,
                                       fontWeight: FontWeight.w600,
                                       color: _textColor,
@@ -12052,7 +6842,8 @@ class _EqualizerBottomSheetState extends State<_EqualizerBottomSheet> {
                                   const SizedBox(height: 2),
                                   Text(
                                     'Low-frequency depth & punch',
-                                    style: GoogleFonts.poppins(
+                                    style: TextStyle(
+                                      fontFamily: _eqFont,
                                       fontSize: 11.5,
                                       fontWeight: FontWeight.w400,
                                       color: _secondaryText,
@@ -12063,11 +6854,12 @@ class _EqualizerBottomSheetState extends State<_EqualizerBottomSheet> {
                             ),
                             Text(
                               '${(_bassBoost * 100).round()}%',
-                              style: GoogleFonts.poppins(
+                              style: TextStyle(
+                                fontFamily: _eqFont,
                                 fontSize: 14,
                                 fontWeight: FontWeight.w600,
                                 color: _bassBoost > 0.001
-                                    ? _activeBlue
+                                    ? _activeAccent
                                     : _secondaryText,
                               ),
                             ),
@@ -12085,11 +6877,11 @@ class _EqualizerBottomSheetState extends State<_EqualizerBottomSheet> {
                             overlayShape: const RoundSliderOverlayShape(
                               overlayRadius: 13,
                             ),
-                            activeTrackColor: _activeBlue,
+                            activeTrackColor: _activeAccent,
                             inactiveTrackColor: _sliderInactive,
-                            thumbColor: _activeBlue,
+                            thumbColor: _activeAccent,
                             overlayColor:
-                                _activeBlue.withValues(alpha: 0.16),
+                                _activeAccent.withValues(alpha: 0.16),
                           ),
                           child: Slider(
                             value: _bassBoost.clamp(0.0, 1.0),

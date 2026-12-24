@@ -3,7 +3,8 @@
 #
 
 list(APPEND FLUTTER_PLUGIN_LIST
-  url_launcher_windows
+  audio_service_win
+  just_audio_windows
 )
 
 list(APPEND FLUTTER_FFI_PLUGIN_LIST

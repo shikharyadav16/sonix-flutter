@@ -1,144 +1,111 @@
-# Sonix — Modern Music Player Mobile App
+# Sonix — Modern Music Player App
 
-Sonix is a premium, feature-rich music player application built with Flutter. Inspired by modern streaming experiences, Sonix blends fluid animations, dynamic ambient gradient lighting extracted from album artwork, and real-time synchronized lyrics into an ultra-sleek audio experience with full background playback support.
+Sonix (`v3.0.3+7`, Android ID `com.shikhar.sonix`) is a feature-rich music player built with Flutter. It blends fluid animations, dynamic ambient gradient lighting extracted from album artwork, real-time synchronized lyrics, 19 selectable player themes/editions, custom playlists, background downloads, and an offline wake-word voice assistant (`Jarvis`).
 
 ---
 
-## Key Features and Functionalities
+## Key Features
 
-### 1. High-Fidelity Audio Streaming and Quality Settings
+### 1. High-Fidelity Audio Streaming & Quality Settings
 
-- **Selectable Bitrates**: Choose your preferred streaming and download quality:
+- **Selectable Bitrates**:
   - **Very High (320 kbps)** — Highest audio fidelity and rich bass.
   - **High (160 kbps)** — Balanced quality and data usage.
   - **Medium (96 kbps)** — Efficient streaming and data saver.
   - **Low (48 kbps)** — Minimal bandwidth usage for slow connections.
-- **Permanent Setting Storage**: The selected audio quality is stored permanently on the user's device and automatically respected during playback and downloads.
+- **Smart Fallback**: When a requested bitrate is unavailable, Sonix prefers the nearest lower bitrate before exceeding a data-saving limit. Local/downloaded files always play directly from disk.
+- **Persistent Preference**: Stored locally on device and applied automatically during playback.
 
 ### 2. Seamless Crossfade Playback
 
-- **Equal-Power Crossfade**: Tracks blend into each other using a configurable crossfade window (default 8 seconds), with the outgoing track fading out on a cosine curve and the incoming track fading in on a sine curve.
-- **Silent Pre-Buffering**: The next track is fetched and pre-buffered up to 13 seconds before the current track ends, guaranteeing a gapless transition.
-- **Dual Audio Pipeline**: Two independent `just_audio` players run in parallel, allowing bitrate and metadata changes to be applied without interrupting the listening experience.
-- **Graceful Manual Transitions**: Manual track switches apply a short 350 ms fade-out to prevent audio clicks and pops.
+- **Equal-Power Crossfade**: Outgoing track fades out on a cosine curve while the incoming track fades in on a sine curve over a configurable window (default 8 seconds).
+- **Silent Pre-Buffering**: The next track is fetched and pre-buffered up to 13 seconds before the current track ends (8 s crossfade + 5 s prefetch lead).
+- **Dual Audio Pipeline**: Two independent `just_audio` players run in parallel for gapless transitions.
+- **Graceful Manual Transitions**: Manual track switches apply a 350 ms fade-out to avoid clicks and pops.
 
-### 3. Sleep Timer (in Settings)
+### 3. Jarvis Offline Wake-Word & Voice Search (Android)
 
-- **Custom Hours and Minutes Input**: Enter exact hours and minutes to automatically stop music.
-- **Quick Preset Chips**: Fast one-tap options for `15 min`, `30 min`, and `1 hr`.
-- **Live Countdown Badge**: Displays remaining time in real time.
-- **Automatic Pause**: Music gracefully pauses when the timer expires.
-- **Cancel Anytime**: A single tap cancels or resets the timer.
+- **On-Device Wake Word**: Uses openWakeWord ONNX models (`embedding_model.onnx`, `melspectrogram.onnx`) running locally via `onnxruntime-android` inside `JarvisWakeWordService`.
+- **Selectable Wake Phrases**: Choose between `Alexa`, `Hey Mycroft`, and `Hey Jarvis`, with configurable detection sensitivity.
+- **Voice Command Flow**: Automatically listens after the wake word, plays bundled greeting/response audio prompts, parses natural queries (including Hindi/Hinglish suffixes like `bajao` / `चला दो`), and starts playback immediately.
+- **Interactive Voice Sheet**: Also accessible from the UI microphone button with live waveform/pulse animation and quick command chips.
 
-### 4. Permanent Liked Songs and Favorites
+### 4. Themes & Player Editions (19 Styles)
 
-- **Offline Persistence**: Liked songs are permanently saved locally on the device using `shared_preferences`.
-- **Instant Heart Toggle**: Tap the heart icon to instantly like or unlike a track.
-- **Dedicated Liked Songs Library**:
-  - Accessible via the top-right user menu.
-  - Features a gradient artwork banner, track count, Play All, and Shuffle controls.
-  - Full queue integration with playback loop.
+- **19 Selectable Styles**: `Mono`, `Violet`, `Grove`, `Linen`, `Pulse`, `Orbit`, `Prism`, `Bloom`, `Encore`, `Vault`, `Backstage`, `Mulberry`, `Press`, `Catalog`, `Stereo`, `Flux`, `Live`, `Noir`, and `Sunset`.
+- **Custom Visual Editions**: Distinct layouts, typography, corner radii, and accent palettes per style, with Dark, Light, and System theme modes.
+- **Bundled Fonts**: `DMSans`, `Inter`, `Manrope`, `Montserrat`, `Outfit`, `PlusJakartaSans`, `Poppins` (default), `RobotoSlab`, and `SourceSans3` are bundled under `assets/fonts/`.
 
-### 5. Offline Songs Library
+### 5. Personal Playlists & Library Management
 
-- **Automatic Device Scan**: Uses Android's MediaStore API through a native method channel to index audio files across internal and external storage.
-- **Recursive Fallback Search**: A breadth-first traversal across `/storage/emulated/0`, `/sdcard`, and `/storage/self/primary` for devices where MediaStore does not cover all directories.
-- **Manual Import**: Users can pick individual audio files through the system file picker.
-- **Voice Note Exclusion**: WhatsApp voice notes and any `.opus` files are filtered out automatically.
-- **Looping Offline Playlist**: The offline library plays as an infinitely looping playlist with the same queue and shuffle controls as online content.
+- **Custom Playlists**: Create, rename, delete, and manage personal playlists with local persistence (`shared_preferences`).
+- **Liked Songs**: Instant heart toggle with a dedicated Liked Songs view featuring Play All and Shuffle.
+- **Playback History**: Automatically retains recently played tracks (default limit: 10).
+- **Offline Songs Library**: Indexes local audio on Android via MediaStore with a recursive fallback scan and manual file picker import; excludes WhatsApp voice notes and `.opus` files.
 
-### 6. Synchronized Real-Time Lyrics
+### 6. Native Downloads
 
-- **Dual-Source Lyrics Resolution**:
-  - LRCLIB is queried first for timestamped synced lyrics.
-  - JioSaavn's `lyrics.getLyrics` endpoint serves as a plain-text fallback.
-- **Auto-Scrolling Synced Lyrics**: Follows song progress line by line with smooth animations.
-- **Interactive Lyric Seeking**: Tap any lyric line to jump playback directly to that timestamp.
-- **Smart Scroll-Lock and Sync Pill**: Manual scrolling pauses auto-scroll; a floating "Sync lyrics" button snaps back to the current line in one tap.
-- **Fullscreen and Sheet Modes**: Lyrics are available inside the floating bottom sheet or in full-screen mode.
+- **Android DownloadManager**: Enqueues high-quality audio downloads natively via a method channel so transfers continue in the background with system notifications even when Sonix is closed.
+- **Cross-Platform Save**: Uses `file_picker` save dialogs on desktop/non-Android platforms.
+- **Offline Integration**: Completed downloads are automatically registered in the offline library.
 
-### 7. Dynamic Album Art Color Theming and Fullscreen Player
+### 7. Synchronized Real-Time Lyrics
 
-- **Adaptive Ambient Glow**: Real-time palette extraction from song artwork (`palette_generator`) powers multi-blob animated radial gradients that shift subtly over time.
-- **Fullscreen and Mini-Player**:
-  - Fullscreen view with vinyl record artwork, time scrubber, and playback controls.
-  - Compact persistent bottom player bar for effortless navigation while browsing.
+- **Dual-Source Resolution**: Queries LRCLIB first for timestamped synced lyrics, falling back to JioSaavn's `lyrics.getLyrics` endpoint.
+- **Auto-Scroll & Seeking**: Smoothly tracks playback line by line; tap any lyric line to seek directly.
+- **Scroll-Lock & Sync Pill**: Manual scrolling pauses auto-scroll with a one-tap pill to re-sync.
 
-### 8. Global Search and Queue Management
+### 8. Dynamic Ambient Artwork & Fullscreen Player
 
-- **Instant Search**: Search across millions of songs, albums, artists, and playlists through JioSaavn's public API.
-- **Intelligent Suggestions Queue**: On playing a single song, a batch of 15 related tracks is fetched automatically (album siblings plus primary artist top tracks) so music continues without manual intervention.
-- **Two Distinct Playback Modes**:
-  - **Suggestions Mode**: Infinite radio-style playback seeded from a chosen track.
-  - **Playlist Mode**: Loops through the full playlist, album, or artist discography.
-- **Reorderable Up Next**: Drag to reorder upcoming tracks inside the Up Next bottom sheet.
+- **Adaptive Ambient Glow**: Real-time palette extraction (`palette_generator`) drives animated radial gradient lighting around the player.
+- **Fullscreen & Mini-Player**: Fullscreen player with artwork, scrubber, lyrics, and controls paired with a persistent mini-player bar.
 
-### 9. Five-Band Equalizer with Bass Boost
+### 9. Global Search & Queue Management
 
-- **System-Level Effects**: Powered by `AndroidEqualizer` and `AndroidLoudnessEnhancer` in both audio pipelines.
-- **Eleven Presets**: Flat, Bass Boost, Rock, Pop, Electronic, Hip Hop, Jazz, Classical, Vocal Boost, Acoustic, and Deep Bass.
-- **Per-Band Control**: Adjust each of the five bands independently, with automatic "Custom" preset detection.
-- **Bass Boost Slider**: Adds up to 10 dB of low-frequency gain.
-- **Full Persistence**: All settings — enabled state, preset, band gains, and bass boost level — are saved across sessions.
+- **Instant Search**: Search songs, albums, artists, and playlists via JioSaavn's public API.
+- **Smart Suggestions Queue**: Automatically fetches 15 related tracks when playing a single song.
+- **Reorderable Up Next**: Drag to reorder upcoming tracks inside the Up Next sheet.
+- **Song Options Menu**: Like/unlike, play with queue, download, add to playlist, open equalizer, or remove from playlist.
 
-### 10. Song Options Menu
+### 10. Five-Band Equalizer with Bass Boost
 
-- **Available Exclusively on Songs**: Appears on song cards, search results, playlist tracks, and the player.
-- **Options Included**:
-  - Like or unlike a track.
-  - Play the song with contextual queue.
-  - Download audio (retrieves the direct high-quality audio URL up to 320 kbps).
-  - Open the equalizer.
-  - Remove from playlist (when applicable).
+- **System-Level Effects**: Powered by `AndroidEqualizer` and `AndroidLoudnessEnhancer` on both audio pipelines.
+- **Eleven Presets**: Flat, Bass Boost, Rock, Pop, Electronic, Hip Hop, Jazz, Classical, Vocal Boost, Acoustic, and Deep Bass (plus automatic Custom detection).
+- **Persistent Settings**: Enabled state, preset, per-band gains, and bass boost level persist across launches.
 
-### 11. User Onboarding and Settings
+### 11. Sleep Timer, Onboarding & Background Audio
 
-- **First-Time Welcome Flow**: A clean onboarding screen captures the user's name, age, and preferred music language (English or Hindi).
-- **Profile Management**: Name and age can be updated at any time from the Settings menu.
-- **Music Language Preference**: Toggle between English and Hindi feeds with distinct curated content for each.
-- **Clean Header Navigation**: A compact user avatar on the top right provides direct access to Liked Songs, Offline Songs, Equalizer, and Settings, with full Android navigation bar clearance.
-
-### 12. Background Audio and System Integration
-
-- **Media Notification**: Full integration with Android's MediaSession through `audio_service`, providing play, pause, skip next, and skip previous controls.
-- **Lock Screen Controls**: Album artwork, title, and artist appear on the lock screen with full playback controls.
-- **Persistent Buffering State**: The notification remains visible during track transitions rather than being dismissed by the OS.
-- **Automatic Resume on Interruption End**: Playback gracefully resumes after calls and other system audio interruptions.
-
-### 13. Theme Support
-
-- **Three Theme Modes**: Dark, Light, and System-following.
-- **Per-Track Palette Adaptation**: Every playing track generates a themed gradient based on its artwork, so the interface subtly shifts with the music.
-- **Persistent Preference**: The selected theme is stored locally and applied on every launch.
+- **Sleep Timer**: Custom hours/minutes input, quick presets (`15 min`, `30 min`, `1 hr`), live countdown, and auto-pause.
+- **Onboarding & Profile**: First-time setup for name, age, and preferred music language (English/Hindi), editable later in Settings.
+- **Background Audio & MediaSession**: Full notification and lock-screen controls via `audio_service`, with Windows desktop support via `just_audio_windows` and `audio_service_win`.
 
 ---
 
 ## Technology Stack
 
 - **Framework**: [Flutter](https://flutter.dev/) (Dart SDK `^3.12.0`)
-- **Audio Engine**: [`just_audio`](https://pub.dev/packages/just_audio)
-- **Background Audio**: [`audio_service`](https://pub.dev/packages/audio_service)
+- **Audio Engine**: [`just_audio`](https://pub.dev/packages/just_audio), [`just_audio_windows`](https://pub.dev/packages/just_audio_windows)
+- **Background Audio**: [`audio_service`](https://pub.dev/packages/audio_service), [`audio_service_win`](https://pub.dev/packages/audio_service_win)
+- **Offline Wake Word**: [`onnxruntime-android`](https://onnxruntime.ai/) (`1.18.0`) + [openWakeWord](https://github.com/dscripka/openWakeWord) v0.5.1 ONNX models
 - **Media URL Decryption**: [`dart_des`](https://pub.dev/packages/dart_des)
 - **Palette Extraction**: [`palette_generator`](https://pub.dev/packages/palette_generator)
 - **Icons**: [`phosphor_icons`](https://pub.dev/packages/phosphor_icons)
 - **Local Persistence**: [`shared_preferences`](https://pub.dev/packages/shared_preferences)
-- **Typography**: [`google_fonts`](https://pub.dev/packages/google_fonts) (Manrope)
-- **URL and Download Launching**: [`url_launcher`](https://pub.dev/packages/url_launcher)
-- **File Picker**: [`file_picker`](https://pub.dev/packages/file_picker)
-- **Networking**: [`http`](https://pub.dev/packages/http)
+- **Typography**: Bundled local fonts + [`google_fonts`](https://pub.dev/packages/google_fonts)
+- **File Picking & Networking**: [`file_picker`](https://pub.dev/packages/file_picker), [`http`](https://pub.dev/packages/http)
 
 ---
 
 ## Architecture Overview
 
-### API and Media URL Decryption
+### API & Media URL Decryption
 
-Sonix communicates directly with JioSaavn's public API. No backend server is required.
+Sonix communicates directly with JioSaavn's public API with no backend server:
 
 - **Base endpoint**: `https://www.jiosaavn.com/api.php`
 - **Context string**: `ctx=web6dot0&api_version=4&_format=json&_marker=0`
 
-Encrypted media URLs are decrypted on the client using Triple-DES in ECB mode with the key `38346591` and PKCS7 padding. Bitrate variants are produced by replacing the `_NN.mp4` suffix in the decrypted URL.
+Encrypted media URLs are decrypted client-side using Triple-DES (ECB, key `38346591`, PKCS7 padding). Bitrate variants are selected by replacing the `_NN.mp4` suffix:
 
 | Quality | Suffix |
 | --- | --- |
@@ -149,12 +116,11 @@ Encrypted media URLs are decrypted on the client using Triple-DES in ECB mode wi
 
 ### Crossfade Engine
 
-The crossfade engine is implemented in `CrossfadePlayer` using two parallel `AudioPlayer` instances:
+`CrossfadePlayer` runs two parallel `AudioPlayer` instances:
 
-- Preload begins 13 seconds before the current track ends (5 seconds crossfade plus 8 seconds prefetch lead).
-- At exactly 5 seconds before end of file, an equal-power fade begins.
-- Volume is updated every 40 milliseconds (25 updates per second).
-- On completion, the active player role is transferred to the incoming player without interruption.
+- Preload begins 13 seconds before the current track ends (`crossfadeDurationSeconds` 8 s + `prefetchLeadSeconds` 5 s).
+- At 8 seconds before end of file, an equal-power fade runs every 40 ms (25 updates/sec).
+- On completion, active playback transfers seamlessly to the incoming player.
 
 ---
 
@@ -162,10 +128,11 @@ The crossfade engine is implemented in `CrossfadePlayer` using two parallel `Aud
 
 ### Prerequisites
 
-- [Flutter SDK](https://docs.flutter.dev/get-started/install) installed (version 3.12.0 or newer)
-- An Android or iOS device or emulator configured
+- [Flutter SDK](https://docs.flutter.dev/get-started/install) (Dart `^3.12.0` or newer)
+- Android Studio / Android SDK (or Windows/iOS toolchain for target platform)
+- Release signing config (`android/key.properties` and keystore — ignored by git) if building Android release APKs/AABs
 
-### Installation and Running
+### Installation & Running
 
 1. **Clone the repository:**
    ```bash
@@ -183,78 +150,79 @@ The crossfade engine is implemented in `CrossfadePlayer` using two parallel `Aud
    flutter run
    ```
 
-### Android Permissions
+### Android Permissions & Services
 
-Add the following permissions to `android/app/src/main/AndroidManifest.xml`:
+Key permissions declared in `android/app/src/main/AndroidManifest.xml`:
 
-```xml
-<uses-permission android:name="android.permission.INTERNET"/>
-<uses-permission android:name="android.permission.READ_MEDIA_AUDIO"/>
-<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
-                 android:maxSdkVersion="32"/>
-<uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
-<uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
-<uses-permission android:name="android.permission.WAKE_LOCK"/>
-```
+- `INTERNET`, `WAKE_LOCK`
+- `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MEDIA_PLAYBACK`, `FOREGROUND_SERVICE_MICROPHONE`
+- `RECORD_AUDIO` (for Jarvis wake-word & voice search)
+- `POST_NOTIFICATIONS`
+- `READ_MEDIA_AUDIO`, `READ_EXTERNAL_STORAGE`, `WRITE_EXTERNAL_STORAGE`, `MANAGE_EXTERNAL_STORAGE`
 
-Register the audio service and media button receiver inside the `<application>` element:
+Registered services/receivers:
 
-```xml
-<service
-    android:name="com.ryanheise.audioservice.AudioService"
-    android:foregroundServiceType="mediaPlayback"
-    android:exported="true">
-    <intent-filter>
-        <action android:name="android.media.browse.MediaBrowserService"/>
-    </intent-filter>
-</service>
-
-<receiver
-    android:name="com.ryanheise.audioservice.MediaButtonReceiver"
-    android:exported="true">
-    <intent-filter>
-        <action android:name="android.intent.action.MEDIA_BUTTON"/>
-    </intent-filter>
-</receiver>
-```
-
-Set `android:launchMode="singleTop"` on the `MainActivity` declaration.
+- `com.ryanheise.audioservice.AudioService` (`mediaPlayback`)
+- `com.ryanheise.audioservice.MediaButtonReceiver`
+- `.JarvisWakeWordService` (`microphone` / `RecognitionService`)
 
 ---
 
 ## Project Structure
 
-```
+```text
 sonix-flutter/
+├── android/app/src/main/kotlin/com/example/song_player_mobile/
+│   ├── MainActivity.kt          # MediaStore scan, downloads & Jarvis channels
+│   ├── JarvisWakeWordService.kt # Foreground wake-word & recognition service
+│   └── OpenWakeWordEngine.kt    # ONNX Runtime openWakeWord inference engine
+├── assets/fonts/                # Bundled font families & licenses
 ├── lib/
-│   ├── main.dart              # Main entrypoint, UI, state, and playback logic
-│   ├── onboarding_screen.dart # First-time user setup screen
-│   ├── audio_handler.dart     # audio_service background handler
-│   ├── crossfade_player.dart  # Dual AudioPlayer crossfade engine
-│   ├── constants.dart         # App constants and input formatters
-│   └── user_storage.dart      # Local persistence (profile, likes, history, EQ)
-├── pubspec.yaml               # Project configuration and dependencies
-└── README.md                  # Documentation
+│   ├── main.dart                # App entrypoint, state, playback & home UI
+│   ├── onboarding_screen.dart   # First-time user setup screen
+│   ├── audio_handler.dart       # audio_service background handler
+│   ├── audio_quality.dart       # Bitrate selection & local audio helpers
+│   ├── crossfade_player.dart    # Dual AudioPlayer equal-power crossfade engine
+│   ├── constants.dart           # Centralized config, colors & typography
+│   ├── downloads.dart           # Android DownloadManager & file save logic
+│   ├── jarvis_service.dart      # Wake-word lifecycle & speech command parsing
+│   ├── jarvis_listening_overlay.dart # Fullscreen voice listening overlay
+│   ├── jarvis_voice_sheet.dart  # Interactive voice assistant modal sheet
+│   ├── playlists.dart           # Personal playlists management
+│   ├── search.dart              # Global search UI
+│   ├── settings.dart            # Profile, quality, wake word & sleep timer
+│   ├── song_options.dart        # Per-track actions sheet
+│   ├── user_storage.dart        # SharedPreferences persistence layer
+│   ├── themes/                  # Player styles, editions, library & transitions
+│   ├── models/                  # Pretrained openWakeWord ONNX models & NOTICE.txt
+│   ├── greetings/               # Bundled Jarvis greeting audio clips
+│   ├── request/                 # Bundled Jarvis search-acknowledgement clips
+│   └── incorrect_response/      # Bundled Jarvis fallback response clips
+├── pubspec.yaml                 # Dependencies, fonts & bundled assets
+└── README.md                    # Documentation
 ```
 
 ---
 
 ## Configuration
 
-All tunable values are defined in `constants.dart`.
+Key tunable values in `lib/constants.dart`:
 
 | Constant | Default | Purpose |
 | --- | --- | --- |
-| `crossfadeDurationSeconds` | 8 | Length of the crossfade |
-| `prefetchLeadSeconds` | 5 | Additional lead time before crossfade begins |
-| `minCrossfadeSongDurationSeconds` | 13 | Tracks shorter than this do not crossfade |
-| `crossfadeTickIntervalMs` | 40 | Volume curve update interval |
-| `manualSwitchFadeOutMs` | 350 | Fade-out duration on manual track switch |
-| `suggestionsBatchSize` | 15 | Size of the automatically generated queue |
-| `historyLimit` | 10 | Recently played entries retained |
-| `minPlayDurationForHistorySeconds` | 10 | Threshold before a track is added to history |
+| `fontPrimaryFamily` | `Poppins` | Default UI font family |
+| `crossfadeDurationSeconds` | `8` | Length of the equal-power crossfade |
+| `prefetchLeadSeconds` | `5` | Lead time before crossfade begins |
+| `minCrossfadeSongDurationSeconds` | `13` | Minimum track length to crossfade |
+| `crossfadeTickIntervalMs` | `40` | Volume curve update interval |
+| `manualSwitchFadeOutMs` | `350` | Fade-out on manual track switch |
+| `suggestionsBatchSize` | `15` | Auto-generated suggestion batch size |
+| `historyLimit` | `10` | Recently played entries retained |
+| `minPlayDurationForHistorySeconds` | `10` | Threshold before logging history |
 | `defaultSongQuality` | `320kbps` | Initial stream quality |
 | `defaultTheme` | `dark` | Startup theme mode |
+| `jarvisMaxSpeechDurationSeconds` | `11` | Max voice listening duration |
+| `jarvisRequestTimeoutSeconds` | `10` | Catalog lookup timeout for voice search |
 
 ---
 
@@ -262,48 +230,23 @@ All tunable values are defined in `constants.dart`.
 
 | Issue | Resolution |
 | --- | --- |
-| Notification does not appear | Confirm that `FOREGROUND_SERVICE_MEDIA_PLAYBACK` is declared and the audio service is registered in the manifest. |
-| No audio in release builds | Verify the `INTERNET` permission and confirm cleartext traffic is permitted for legacy JioSaavn CDN hosts. |
-| Offline scan returns no results | Grant `READ_MEDIA_AUDIO` on Android 13 or newer, or `READ_EXTERNAL_STORAGE` on older versions, then run Scan Storage. |
-| Crossfade is choppy | Increase `prefetchLeadSeconds` in `constants.dart`. |
-| Lyrics are not synced | Verify that the device can reach `lrclib.net`. |
+| Notification does not appear | Verify `FOREGROUND_SERVICE_MEDIA_PLAYBACK` and `POST_NOTIFICATIONS` permissions and confirm `AudioService` is registered. |
+| No audio in release builds | Verify `INTERNET` permission and cleartext traffic allowances for legacy CDN hosts. |
+| Offline scan returns no results | Grant `READ_MEDIA_AUDIO` (Android 13+) or storage permission on older versions, then re-scan. |
+| Crossfade feels choppy | Increase `prefetchLeadSeconds` in `lib/constants.dart`. |
+| Lyrics are not synced | Ensure the device can reach `lrclib.net`. |
+| Jarvis wake word does not trigger | Grant `RECORD_AUDIO`, verify the foreground microphone service is allowed, and adjust sensitivity in Settings. |
 
 ---
 
-## Roadmap
+## Legal & Licenses
 
-- iOS support and CarPlay integration
-- Playlist creation and cloud synchronisation
-- Gapless playback toggle
-- ReplayGain and loudness normalisation
-- Chromecast and AirPlay support
-- Home screen widget and Wear OS tile
-
----
-
-## Legal
-
-Sonix is an educational demonstration project and is not affiliated with JioSaavn. It streams from JioSaavn's publicly reachable API endpoints. Users are responsible for complying with their local copyright laws and must not redistribute content obtained through this application.
-
----
-
-## License
-
-MIT License. See the `LICENSE` file for details.
+- **App disclaimer**: Sonix is an educational demonstration project and is not affiliated with JioSaavn. Users are responsible for complying with local copyright laws.
+- **Pretrained wake-word models**: The bundled `alexa.onnx`, `hey_mycroft.onnx`, and `jarvis.onnx` classifiers from [openWakeWord v0.5.1](https://github.com/dscripka/openWakeWord/releases/tag/v0.5.1) are licensed under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). See `lib/models/NOTICE.txt`.
+- **Code license**: MIT License.
 
 ---
 
 ## Acknowledgements
 
-Built using the following open-source projects:
-
-- `just_audio`
-- `audio_service`
-- `palette_generator`
-- `dart_des`
-- `phosphor_icons`
-- `google_fonts`
-- `file_picker`
-- `url_launcher`
-- LRCLIB
-- JioSaavn
+Built with `just_audio`, `audio_service`, `palette_generator`, `dart_des`, `phosphor_icons`, `google_fonts`, `file_picker`, `http`, `onnxruntime-android`, openWakeWord, LRCLIB, and JioSaavn.

@@ -1,9 +1,19 @@
+# Documentation (keep only root README.md in git)
+*.md
+!/README.md
+
 # Miscellaneous
 *.class
 *.log
 *.pyc
 *.swp
+*.swo
+*.tmp
+*.bak
+*.orig
 .DS_Store
+Thumbs.db
+Desktop.ini
 .atom/
 .build/
 .buildlog/
@@ -12,34 +22,73 @@
 .swiftpm/
 migrate_working_dir/
 
-# IntelliJ related
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.p12
+*.pem
+*.mobileprovision
+key.properties
+**/key.properties
+**/*.keystore
+**/*.jks
+
+# IntelliJ / Android Studio / Visual Studio / VS Code
 *.iml
 *.ipr
 *.iws
 .idea/
+.vs/
+.vscode/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.vsidx
+*.wsuo
 
-# The .vscode folder contains launch configuration and tasks you configure in
-# VS Code which you may wish to be included in version control, so this line
-# is commented out by default.
-#.vscode/
-
-# Flutter/Dart/Pub related
+# Flutter / Dart / Pub
 **/doc/api/
 **/ios/Flutter/.last_build_id
 .dart_tool/
+.flutter-plugins
 .flutter-plugins-dependencies
+.packages
 .pub-cache/
 .pub/
 /build/
+**/build/
 /coverage/
+/android/.gradle/
+/android/captures/
+/android/.cxx/
+/android/local.properties
+/windows/flutter/ephemeral/
+/linux/flutter/ephemeral/
+/macos/Flutter/ephemeral/
 
-# Symbolication related
+# Build outputs & binaries
+*.apk
+*.aab
+*.ipa
+*.app
+
+# Symbolication & Obfuscation
 app.*.symbols
-
-# Obfuscation related
 app.*.map.json
 
-# Android Studio will place build artifacts here
+# Android Studio build artifacts
 /android/app/debug
 /android/app/profile
 /android/app/release
+
+# Node / Remotion / Promo artifacts
+node_modules/
+**/node_modules/
+/sonix_ad/studio/out/
+/sonix_ad/studio/.remotion/
+
+# Unused root duplicate fonts & scratch files
+/*.ttf
+/test.js

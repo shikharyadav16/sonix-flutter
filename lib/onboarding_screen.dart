@@ -158,7 +158,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                     mainAxisAlignment: MainAxisAlignment.center,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      // Sonix Branding Logo
+                      // Sonix Music Branding Logo
                       Center(
                         child: Container(
                           width: 64,
@@ -180,7 +180,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                       // App Name
                       Center(
                         child: Text(
-                          'Sonix',
+                          'Sonix Music',
                           style: TextStyle(
                             fontSize: 28,
                             fontWeight: FontWeight.w900,
@@ -205,7 +205,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
 
                       // Welcome Headline
                       const Text(
-                        'Welcome to Sonix',
+                        'Welcome to Sonix Music',
                         textAlign: TextAlign.center,
                         style: TextStyle(
                           fontSize: 24,

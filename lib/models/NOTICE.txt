@@ -1,0 +1,8 @@
+The unmodified Alexa v0.1 (alexa.onnx), Hey Mycroft v0.1 (hey_mycroft.onnx)
+and Hey Jarvis v0.1 (jarvis.onnx) classifiers by David Scripka are from
+openWakeWord release v0.5.1.
+https://github.com/dscripka/openWakeWord/releases/tag/v0.5.1
+
+The pretrained models are licensed under Creative Commons Attribution-
+NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0).
+https://creativecommons.org/licenses/by-nc-sa/4.0/

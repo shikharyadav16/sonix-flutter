@@ -21,16 +21,20 @@ class CrossfadePlayer {
   final AndroidLoudnessEnhancer loudnessB = AndroidLoudnessEnhancer();
 
   late final AudioPlayer _playerA = AudioPlayer(
-    audioPipeline: AudioPipeline(
-      androidAudioEffects: [equalizerA, loudnessA],
-    ),
+    audioPipeline: (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
+        ? AudioPipeline(
+            androidAudioEffects: [equalizerA, loudnessA],
+          )
+        : null,
     handleInterruptions: false,
     handleAudioSessionActivation: false,
   );
   late final AudioPlayer _playerB = AudioPlayer(
-    audioPipeline: AudioPipeline(
-      androidAudioEffects: [equalizerB, loudnessB],
-    ),
+    audioPipeline: (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
+        ? AudioPipeline(
+            androidAudioEffects: [equalizerB, loudnessB],
+          )
+        : null,
     handleInterruptions: false,
     handleAudioSessionActivation: false,
   );
@@ -426,6 +430,12 @@ class CrossfadePlayer {
     _durationController.add(_activePlayer.duration);
     _playingController.add(true);
     _processingStateController.add(_activePlayer.processingState);
+  }
+
+  // just_audio keeps the current play/pause intent on source replacement.
+  // Supply the old position at load time to avoid playing the intro first.
+  Future<void> switchStream(AudioSource source, Duration position) async {
+    await _activePlayer.setAudioSource(source, initialPosition: position);
   }
 
   Future<void> setAudioSource(AudioSource source) async {
