@@ -86,8 +86,7 @@ app.*.map.json
 # Node / Remotion / Promo artifacts
 node_modules/
 **/node_modules/
-/sonix_ad/studio/out/
-/sonix_ad/studio/.remotion/
+/sonix_ad/
 
 # Unused root duplicate fonts & scratch files
 /*.ttf
