@@ -17,10 +17,15 @@ import 'package:audio_service/audio_service.dart';
 import 'package:palette_generator/palette_generator.dart';
 import 'package:phosphor_icons/phosphor_icons.dart';
 
+import 'app_update_service.dart';
 import 'audio_handler.dart';
+import 'auth_service.dart';
+import 'connectivity_service.dart';
 import 'constants.dart';
 import 'crossfade_player.dart';
+import 'no_internet_screen.dart';
 import 'onboarding_screen.dart';
+import 'update_required_screen.dart';
 import 'user_storage.dart';
 import 'jarvis_service.dart';
 
@@ -2114,10 +2119,16 @@ class SonixApp extends StatefulWidget {
   State<SonixApp> createState() => _SonixAppState();
 }
 
-class _SonixAppState extends State<SonixApp> {
+class _SonixAppState extends State<SonixApp> with WidgetsBindingObserver {
   PlayerStyle _style = PlayerStyle.mono;
   bool _checkedOnboarding = false;
+  bool _checkedStartup = false;
   bool _isOnboarded = false;
+  bool _hasInternet = true;
+  AppUpdateInfo? _updateInfo;
+  bool _checkingUpdate = false;
+  Timer? _updateRetryTimer;
+  int _updateRetryAttempt = 0;
   UserProfile? _userProfile;
   Map<PlayerStyle,String> _modes = {};
   String get _themeMode => _modes[_style] ?? _style.defaultMode;
@@ -2125,10 +2136,128 @@ class _SonixAppState extends State<SonixApp> {
   @override
   void initState() {
     super.initState();
-    _checkOnboarding();
+    WidgetsBinding.instance.addObserver(this);
+    ConnectivityService.instance.hasInternetNotifier.addListener(
+      _onConnectivityChanged,
+    );
+    unawaited(_bootstrapApp());
   }
 
-  Future<void> _checkOnboarding() async {
+  @override
+  void dispose() {
+    _updateRetryTimer?.cancel();
+    ConnectivityService.instance.hasInternetNotifier.removeListener(
+      _onConnectivityChanged,
+    );
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_refreshStatusOnResume());
+    }
+  }
+
+  void _cancelUpdateRetry() {
+    _updateRetryTimer?.cancel();
+    _updateRetryTimer = null;
+    _updateRetryAttempt = 0;
+  }
+
+  void _scheduleUpdateRetry() {
+    if (!mounted || !ConnectivityService.instance.hasInternet) return;
+    _updateRetryTimer?.cancel();
+    const delays = [
+      Duration(seconds: 2),
+      Duration(seconds: 4),
+      Duration(seconds: 8),
+    ];
+    final delay = _updateRetryAttempt < delays.length
+        ? delays[_updateRetryAttempt++]
+        : const Duration(seconds: 15);
+    _updateRetryTimer = Timer(delay, () {
+      if (!mounted || !ConnectivityService.instance.hasInternet) return;
+      unawaited(_verifyVersionAndApply());
+    });
+  }
+
+  void _onConnectivityChanged() {
+    if (!mounted || !_checkedStartup) return;
+    final online = ConnectivityService.instance.hasInternet;
+    if (!online) {
+      _cancelUpdateRetry();
+      if (_hasInternet) {
+        setState(() => _hasInternet = false);
+      }
+      return;
+    }
+    if (!_hasInternet) {
+      _cancelUpdateRetry();
+      unawaited(_verifyVersionAndApply(fromReconnect: true));
+    }
+  }
+
+  /// Single serialized version check path for startup, reconnect, and resume.
+  /// - `updateRequired`: locks into [UpdateRequiredScreen] and caches it.
+  /// - `upToDate`: clears any cached mismatch and opens the normal layout.
+  /// - `unreachable`: NEVER clears a known forced update, and retries
+  ///   automatically while online so transient drops cannot bypass it.
+  Future<void> _verifyVersionAndApply({bool fromReconnect = false}) async {
+    if (_checkingUpdate) return;
+    _checkingUpdate = true;
+    try {
+      final result = await AppUpdateService.instance.checkForUpdateResult();
+      if (!mounted) return;
+      if (!ConnectivityService.instance.hasInternet) {
+        _cancelUpdateRetry();
+        if (_hasInternet) setState(() => _hasInternet = false);
+        return;
+      }
+
+      switch (result.status) {
+        case UpdateCheckStatus.updateRequired:
+          _cancelUpdateRetry();
+          setState(() {
+            _updateInfo = result.info;
+            _hasInternet = true;
+          });
+          break;
+        case UpdateCheckStatus.upToDate:
+          _cancelUpdateRetry();
+          setState(() {
+            _updateInfo = null;
+            _hasInternet = true;
+          });
+          break;
+        case UpdateCheckStatus.unreachable:
+          // Never clear a known forced update on a transient/refused check;
+          // move online and retry automatically in the background until the
+          // server confirms either `updateRequired` or `upToDate`.
+          if (!_hasInternet && ConnectivityService.instance.hasInternet) {
+            setState(() => _hasInternet = true);
+          }
+          _scheduleUpdateRetry();
+          break;
+      }
+    } finally {
+      _checkingUpdate = false;
+    }
+  }
+
+  Future<void> _refreshStatusOnResume() async {
+    final online = await ConnectivityService.instance.checkNow();
+    if (!mounted) return;
+    if (!online) {
+      _cancelUpdateRetry();
+      if (_hasInternet) setState(() => _hasInternet = false);
+      return;
+    }
+    await _verifyVersionAndApply(fromReconnect: !_hasInternet);
+  }
+
+  Future<void> _bootstrapApp() async {
     final modes = {
       for (final design in PlayerStyle.values)
         design: await UserStorage.getThemeMode(
@@ -2141,14 +2270,40 @@ class _SonixAppState extends State<SonixApp> {
     if (done) {
       profile = await UserStorage.getProfile();
     }
+    final cachedUpdate = await AppUpdateService.instance.loadCachedUpdate();
+    final online = await ConnectivityService.instance.init();
+    AppUpdateInfo? updateInfo = cachedUpdate;
+    var needsRetry = false;
+    if (online) {
+      final result = await AppUpdateService.instance.checkForUpdateResult();
+      switch (result.status) {
+        case UpdateCheckStatus.updateRequired:
+          updateInfo = result.info;
+          break;
+        case UpdateCheckStatus.upToDate:
+          updateInfo = null;
+          break;
+        case UpdateCheckStatus.unreachable:
+          // Keep cached forced update if present and retry in background.
+          needsRetry = true;
+          break;
+      }
+    }
     if (mounted) {
+      final stillOnline = ConnectivityService.instance.hasInternet;
       setState(() {
         _modes = modes;
         _style = style;
         _isOnboarded = done;
         _userProfile = profile;
+        _hasInternet = stillOnline;
+        _updateInfo = updateInfo;
         _checkedOnboarding = true;
+        _checkedStartup = true;
       });
+      if (stillOnline && needsRetry) {
+        _scheduleUpdateRetry();
+      }
     }
   }
 
@@ -2156,6 +2311,15 @@ class _SonixAppState extends State<SonixApp> {
     setState(() {
       _userProfile = profile;
       _isOnboarded = true;
+    });
+  }
+
+  Future<void> _onSignOut() async {
+    await AuthService.instance.signOut();
+    if (!mounted) return;
+    setState(() {
+      _userProfile = null;
+      _isOnboarded = false;
     });
   }
 
@@ -2207,7 +2371,7 @@ class _SonixAppState extends State<SonixApp> {
       themeMode: _effectiveThemeMode,
       theme: _style.theme(true),
       darkTheme: _style.theme(false),
-      home: !_checkedOnboarding
+      home: !_checkedOnboarding || !_checkedStartup
           ? Scaffold(
               backgroundColor: _effectiveThemeMode == ThemeMode.light
                   ? AppConstants.colorLightBackground
@@ -2220,8 +2384,19 @@ class _SonixAppState extends State<SonixApp> {
                 ),
               ),
             )
+          : (_hasInternet && _updateInfo != null)
+          ? UpdateRequiredScreen(
+              info: _updateInfo!,
+              onRecheck: _refreshStatusOnResume,
+            )
+          : (!_hasInternet && (!_isOnboarded || _updateInfo != null))
+          ? const NoInternetScreen()
           : (_isOnboarded
-                ? SonixHome(userProfile: _userProfile)
+                ? SonixHome(
+                    userProfile: _userProfile,
+                    onSignOut: _onSignOut,
+                    hasInternet: _hasInternet,
+                  )
                 : OnboardingScreen(onComplete: _onComplete)),
     );
   }
@@ -2235,9 +2410,13 @@ class SonixHome extends StatefulWidget {
   const SonixHome({
     super.key,
     this.userProfile,
+    this.onSignOut,
+    this.hasInternet = true,
   });
 
   final UserProfile? userProfile;
+  final Future<void> Function()? onSignOut;
+  final bool hasInternet;
 
   @override
   State<SonixHome> createState() => _SonixHomeState();
@@ -2499,6 +2678,14 @@ class _SonixHomeState extends State<SonixHome>
     final query = value.trim();
     final request = ++_searchRequest;
     _searchDebounceTimer?.cancel();
+    if (!widget.hasInternet) {
+      setState(() {
+        _fullSearchSubmitted = false;
+        _searchSuggestions = [];
+        _loadingSuggestions = false;
+      });
+      return;
+    }
     setState(() {
       _fullSearchSubmitted = false;
       _searchSuggestions = [];
@@ -2542,6 +2729,19 @@ class _SonixHomeState extends State<SonixHome>
       _albumResults = [];
       _playlistResults = [];
     });
+  }
+
+  @override
+  void didUpdateWidget(covariant SonixHome oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.hasInternet && !widget.hasInternet) {
+      _searchDebounceTimer?.cancel();
+      _searchFocusNode.unfocus();
+      final route = _voiceRoute;
+      if (route != null && route.isActive) {
+        route.navigator?.removeRoute(route);
+      }
+    }
   }
 
   @override
@@ -2591,6 +2791,10 @@ class _SonixHomeState extends State<SonixHome>
   Future<void> _runSearch(String value, {bool retry = false}) async {
     final query = value.trim();
     if (query.isEmpty) return;
+    if (!widget.hasInternet) {
+      _message('Connect to the internet to search.');
+      return;
+    }
     final request = ++_searchRequest;
     _searchFocusNode.unfocus();
     _searchDebounceTimer?.cancel();
@@ -2633,6 +2837,10 @@ class _SonixHomeState extends State<SonixHome>
   }
 
   Future<void> _openPlaylist(Playlist playlist) async {
+    if (!widget.hasInternet) {
+      _message('Connect to the internet to open playlists.');
+      return;
+    }
     setState(() {
       _openedPlaylist = playlist;
       _viewingLikedSongs = false;
@@ -2772,6 +2980,11 @@ class _SonixHomeState extends State<SonixHome>
       return;
     }
 
+    if (!widget.hasInternet && !song.isLocalAudio) {
+      _message('Connect to the internet to play online songs.');
+      return;
+    }
+
     // If starting a new track outside of history navigation, truncate any forward history branch
     if (!isHistoryNavigation) {
       if (_playbackHistoryIndex >= 0 &&
@@ -2860,8 +3073,8 @@ class _SonixHomeState extends State<SonixHome>
         });
       }
 
-      // Fetch lyrics in background (online tracks only).
-      if (!resolved.id.startsWith('offline_')) {
+      // Fetch lyrics in background (online tracks only, while connected).
+      if (widget.hasInternet && !resolved.id.startsWith('offline_')) {
         final lyricData = await Api.lyrics(resolved);
         if (!mounted || request != _playRequest) return;
         setState(() {
@@ -2895,6 +3108,10 @@ class _SonixHomeState extends State<SonixHome>
   /// Called when user selects an individual song (from Home, Search, etc.).
   /// Clears existing queue, plays the song, fetches 15 suggestions.
   Future<void> _playSongForSuggestionMode(Song song) async {
+    if (!widget.hasInternet && !song.isLocalAudio) {
+      _message('Connect to the internet to play online songs.');
+      return;
+    }
     // Switch to suggestion mode and clear everything.
     setState(() {
       _playbackMode = PlaybackMode.suggestions;
@@ -2915,6 +3132,10 @@ class _SonixHomeState extends State<SonixHome>
   /// Empties the current playing queue, plays the Jarvis song (making it current),
   /// and fetches the next 15 suggested songs to populate the queue.
   Future<void> _playSongFromJarvis(Song song) async {
+    if (!widget.hasInternet && !song.isLocalAudio) {
+      _message('Connect to the internet to play online songs.');
+      return;
+    }
     // 1. Empty the current playing queue and set mode to suggestions
     setState(() {
       _playbackMode = PlaybackMode.suggestions;
@@ -2945,6 +3166,7 @@ class _SonixHomeState extends State<SonixHome>
 
   /// Fetches next 15 suggested songs for a track played by Jarvis and sets _suggestionQueue.
   Future<void> _fetchSuggestionsForJarvis(String songId, Song fallbackSong) async {
+    if (!widget.hasInternet) return;
     _isFetchingSuggestions = true;
     try {
       List<Song> suggestions = await Api.suggestions(songId, limit: 15);
@@ -2975,7 +3197,9 @@ class _SonixHomeState extends State<SonixHome>
 
   /// Fetch exactly 15 suggestions. Replaces the suggestion queue entirely.
   Future<void> _fetchSuggestions(String songId) async {
-    if (_playbackMode == PlaybackMode.playlist || songId.startsWith('offline_')) {
+    if (!widget.hasInternet ||
+        _playbackMode == PlaybackMode.playlist ||
+        songId.startsWith('offline_')) {
       return;
     }
     if (_isFetchingSuggestions) return;
@@ -3009,6 +3233,10 @@ class _SonixHomeState extends State<SonixHome>
   /// Plays a playlist starting at a specific song index in playlist repeat mode.
   Future<void> _playPlaylistSong(List<Song> songs, int startIndex) async {
     if (songs.isEmpty || startIndex < 0 || startIndex >= songs.length) return;
+    if (!widget.hasInternet && !songs[startIndex].isLocalAudio) {
+      _message('Connect to the internet to play online songs.');
+      return;
+    }
 
     setState(() {
       _playbackMode = PlaybackMode.playlist;
@@ -3107,6 +3335,7 @@ class _SonixHomeState extends State<SonixHome>
     if (_repeatMode == PlaybackRepeatMode.one) return;
     final nextSong = _peekNextSong();
     if (nextSong == null) return;
+    if (!widget.hasInternet && !nextSong.isLocalAudio) return;
 
     _resolveSong(nextSong).then((result) {
       if (result == null || !mounted) return;
@@ -3125,6 +3354,7 @@ class _SonixHomeState extends State<SonixHome>
     if (_audio.isCrossfading || _isLoadingTrack) return;
     final nextSong = _peekNextSong();
     if (nextSong == null) return;
+    if (!widget.hasInternet && !nextSong.isLocalAudio) return;
 
     void executeCrossfade(Song resolved, String stream) {
       final source = _sourceForSong(resolved, stream);
@@ -3162,21 +3392,25 @@ class _SonixHomeState extends State<SonixHome>
                 : null,
           );
 
-          Api.lyrics(resolved).then((lyricData) {
-            if (mounted && _current?.id == resolved.id) {
-              setState(() {
-                _lyrics = lyricData;
-                _parsedLyrics = parseLyrics(lyricData?['syncedLyrics'] as String?);
-                _isLoadingLyrics = false;
-              });
-            }
-          }).catchError((_) {
-            if (mounted && _current?.id == resolved.id) {
-              setState(() {
-                _isLoadingLyrics = false;
-              });
-            }
-          });
+          if (widget.hasInternet && !resolved.id.startsWith('offline_')) {
+            Api.lyrics(resolved).then((lyricData) {
+              if (mounted && _current?.id == resolved.id) {
+                setState(() {
+                  _lyrics = lyricData;
+                  _parsedLyrics = parseLyrics(lyricData?['syncedLyrics'] as String?);
+                  _isLoadingLyrics = false;
+                });
+              }
+            }).catchError((_) {
+              if (mounted && _current?.id == resolved.id) {
+                setState(() {
+                  _isLoadingLyrics = false;
+                });
+              }
+            });
+          } else if (mounted && _current?.id == resolved.id) {
+            setState(() => _isLoadingLyrics = false);
+          }
         },
       );
     }
@@ -3514,6 +3748,12 @@ class _SonixHomeState extends State<SonixHome>
 
   Future<void> _listen({bool wakeWord = false}) async {
     if (!mounted || _openingVoice || _voiceRoute != null) return;
+    if (!widget.hasInternet) {
+      if (!wakeWord) {
+        _message('Connect to the internet to use voice search.');
+      }
+      return;
+    }
     _openingVoice = true;
     final jarvis = JarvisService.instance;
     final resumeMusic = _audio.playing;
@@ -3560,6 +3800,7 @@ class _SonixHomeState extends State<SonixHome>
         normalized == song.title.toLowerCase() ||
         normalized == '${song.title} ${song.artist}'.toLowerCase()).toList();
     if (local.isNotEmpty) return local;
+    if (!widget.hasInternet) return [];
     final tracks = await Api.searchSongs(query, n: 8)
         .timeout(const Duration(seconds: AppConstants.jarvisRequestTimeoutSeconds));
     return tracks;
@@ -4864,6 +5105,10 @@ class _SonixHomeState extends State<SonixHome>
   }
 
   Future<void> _toggleLike(Song song) async {
+    if (!widget.hasInternet) {
+      _message('Connect to the internet to update Liked Songs.');
+      return;
+    }
     final currentlyLiked = _likedSongs.containsKey(song.id);
     final updated = Map<String, Song>.from(_likedSongs);
     if (currentlyLiked) {
@@ -4879,40 +5124,102 @@ class _SonixHomeState extends State<SonixHome>
   }
 
   Future<void> _openUserMenu() async {
+    final offline = !widget.hasInternet;
     final choice = await showModalBottomSheet<String>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
       backgroundColor: _sheetBg,
       builder: (ctx) {
-        Widget item(String key, String title, IconData icon, Color tint, [int? count]) =>
-            ListTile(
-              leading: Container(
-                width: 42, height: 42, alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  color: tint.withValues(alpha: .13),
-                  borderRadius: BorderRadius.circular(13),
-                ),
-                child: Icon(icon, color: tint, size: 22),
+        Widget item(
+          String key,
+          String title,
+          IconData icon,
+          Color tint, {
+          int? count,
+          bool locked = false,
+        }) => ListTile(
+          leading: Container(
+            width: 42,
+            height: 42,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: (locked ? _subtextColor : tint).withValues(alpha: .13),
+              borderRadius: BorderRadius.circular(13),
+            ),
+            child: Icon(
+              icon,
+              color: locked ? _subtextColor : tint,
+              size: 22,
+            ),
+          ),
+          title: _line(
+            title,
+            heading: true,
+            size: 16,
+            color: locked ? _subtextColor : null,
+          ),
+          subtitle: locked
+              ? _line('Requires internet', size: 11.5, color: _subtextColor)
+              : null,
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (locked)
+                Icon(
+                  PhosphorIconsRegular.wifiSlash,
+                  color: _subtextColor,
+                  size: 16,
+                )
+              else if (count != null)
+                _line('$count', color: _subtextColor),
+              const SizedBox(width: 10),
+              Icon(
+                PhosphorIconsRegular.caretRight,
+                color: _subtextColor,
+                size: 16,
               ),
-              title: _line(title, heading: true, size: 16),
-              trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                if (count != null) _line('$count', color: _subtextColor),
-                const SizedBox(width: 10),
-                Icon(PhosphorIconsRegular.caretRight, color: _subtextColor, size: 16),
-              ]),
-              onTap: () => Navigator.pop(ctx, key),
-            );
+            ],
+          ),
+          onTap: () => Navigator.pop(ctx, key),
+        );
         return _MenuSheet(title: 'Your library', children: [
-          item('playlists', 'My Playlists', PhosphorIconsFill.playlist,
-              _isLight ? const Color(0xff7742bd) : const Color(0xffc09aff), _personalPlaylists.length),
-          item('liked', 'Liked Songs', PhosphorIconsFill.heart,
-              _isLight ? const Color(0xffc32855) : const Color(0xffff7996), _likedSongs.length),
-          item('offline', 'Offline Songs', PhosphorIconsFill.folderSimple,
-              _isLight ? const Color(0xff007156) : const Color(0xff72d8b3), _offlineSongs.length),
+          item(
+            'playlists',
+            'My Playlists',
+            PhosphorIconsFill.playlist,
+            _isLight ? const Color(0xff7742bd) : const Color(0xffc09aff),
+            count: _personalPlaylists.length,
+            locked: offline,
+          ),
+          item(
+            'liked',
+            'Liked Songs',
+            PhosphorIconsFill.heart,
+            _isLight ? const Color(0xffc32855) : const Color(0xffff7996),
+            count: _likedSongs.length,
+            locked: offline,
+          ),
+          item(
+            'offline',
+            'Offline Songs',
+            PhosphorIconsFill.folderSimple,
+            _isLight ? const Color(0xff007156) : const Color(0xff72d8b3),
+            count: _offlineSongs.length,
+          ),
           Divider(height: 24, indent: 14, endIndent: 14, color: _borderColor),
-          item('equalizer', 'Equalizer', PhosphorIconsRegular.slidersHorizontal, _textColor),
-          item('settings', 'Settings', PhosphorIconsRegular.gearSix, _textColor),
+          item(
+            'equalizer',
+            'Equalizer',
+            PhosphorIconsRegular.slidersHorizontal,
+            _textColor,
+          ),
+          item(
+            'settings',
+            'Settings',
+            PhosphorIconsRegular.gearSix,
+            _textColor,
+          ),
         ]);
       },
     );
@@ -4999,11 +5306,8 @@ class _SonixHomeState extends State<SonixHome>
         currentLanguage: _musicLanguage,
         getSleepTimerRemaining: () => _sleepTimerRemaining,
         onSaveProfile: (name, age) async {
-          final updated = UserProfile(
-            name: name,
-            age: age,
-            language: _musicLanguage,
-          );
+          final updated = (_userProfile ?? UserProfile(name: name, age: age))
+              .copyWith(name: name, age: age, language: _musicLanguage);
           await UserStorage.saveProfile(
             name: name,
             age: age,
@@ -5024,16 +5328,21 @@ class _SonixHomeState extends State<SonixHome>
           if (mounted) {
             setState(() => _musicLanguage = lang);
           }
-          await UserStorage.saveLanguage(lang);
+          await AuthService.instance.updateLanguage(lang);
           if (_userProfile != null) {
             _userProfile = _userProfile!.copyWith(language: lang);
           }
         },
+        onSignOut: widget.onSignOut,
       ),
     );
   }
 
   void _playNext(Song song) {
+    if (!widget.hasInternet && !song.isLocalAudio) {
+      _message('Connect to the internet to queue online songs.');
+      return;
+    }
     if (_current == null) {
       _playSongForSuggestionMode(song);
       return;
@@ -5081,6 +5390,10 @@ class _SonixHomeState extends State<SonixHome>
   }
 
   void _addToQueue(Song song) {
+    if (!widget.hasInternet && !song.isLocalAudio) {
+      _message('Connect to the internet to queue online songs.');
+      return;
+    }
     if (_current == null) {
       _playSongForSuggestionMode(song);
       return;

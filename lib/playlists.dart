@@ -201,6 +201,10 @@ extension _Playlists on _SonixHomeState {
       '${playlist.songs.length} ${playlist.songs.length == 1 ? "song" : "songs"}';
 
   Future<void> _myPlaylists([Song? song]) async {
+    if (!widget.hasInternet) {
+      _message('Connect to the internet to access My Playlists.');
+      return;
+    }
     final choice = await showModalBottomSheet<String>(
       context: context,
       useSafeArea: true,
@@ -485,6 +489,10 @@ class _TrackPickerState extends State<_TrackPicker> {
       _results = [];
     });
     if (query.isEmpty) return;
+    if (!ConnectivityService.instance.hasInternet) {
+      setState(() => _loading = false);
+      return;
+    }
     _debounce = Timer(const Duration(milliseconds: 400), () async {
       List<Song> results;
       try {

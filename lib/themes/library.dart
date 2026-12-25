@@ -162,6 +162,8 @@ extension _StyleLibrary on _SonixHomeState {
   }
 
   Widget _styledLibrary() {
+    final offline = !widget.hasInternet;
+    final blockedByOffline = offline && !_viewingOfflineSongs;
     final searching =
         !_homeMode &&
         _openedPlaylist == null &&
@@ -176,12 +178,13 @@ extension _StyleLibrary on _SonixHomeState {
             constraints: const BoxConstraints(maxWidth: 760),
             child: Column(
               children: [
-                if (searching) _searchHeader(),
+                if (searching && !blockedByOffline) _searchHeader(),
                 Expanded(
-                  child:
-                      _openedPlaylist != null ||
-                          _viewingLikedSongs ||
-                          _viewingOfflineSongs
+                  child: blockedByOffline
+                      ? const NoInternetScreen(embedded: true)
+                      : _openedPlaylist != null ||
+                            _viewingLikedSongs ||
+                            _viewingOfflineSongs
                       ? _collection()
                       : searching
                       ? _searchPage()
@@ -189,9 +192,10 @@ extension _StyleLibrary on _SonixHomeState {
                 ),
                 if (!keyboard) ...[
                   if (_current != null) _draggableMini(_current!),
-                  if (_style != PlayerStyle.mono &&
-                      _style != PlayerStyle.catalog &&
-                      _style != PlayerStyle.flux)
+                  if (offline ||
+                      (_style != PlayerStyle.mono &&
+                          _style != PlayerStyle.catalog &&
+                          _style != PlayerStyle.flux))
                     SlideTransition(
                       position: Tween(
                         begin: Offset.zero,
@@ -220,14 +224,24 @@ extension _StyleLibrary on _SonixHomeState {
         s == PlayerStyle.vault ||
         s == PlayerStyle.backstage;
     final raised = s.glass || s == PlayerStyle.bloom;
-    final selected = _viewingLikedSongs
+    final offline = !widget.hasInternet;
+    final selected = offline
+        ? (_viewingOfflineSongs ? _Destination.offline : _Destination.home)
+        : _viewingLikedSongs
         ? _Destination.likes
         : _viewingOfflineSongs
         ? _Destination.offline
         : !_homeMode
         ? _Destination.search
         : _Destination.home;
-    final items = switch (s) {
+    final items = offline
+        ? [
+            _Destination.home,
+            _Destination.offline,
+            _Destination.profile,
+            _Destination.settings,
+          ]
+        : switch (s) {
       PlayerStyle.mulberry || PlayerStyle.stereo => [
         _Destination.home,
         _Destination.profile,
@@ -355,7 +369,8 @@ extension _StyleLibrary on _SonixHomeState {
       child: Row(
         children: [
           for (final dest in items) ...[
-            if ((pulse || s == PlayerStyle.orbit) &&
+            if (!offline &&
+                (pulse || s == PlayerStyle.orbit) &&
                 dest == _Destination.offline)
               Container(
                 width: 52,
@@ -402,7 +417,7 @@ extension _StyleLibrary on _SonixHomeState {
                         : null,
                   ),
                 ),
-                if (grouped) ...[
+                if (!offline && grouped) ...[
                   const SizedBox(width: 8),
                   _frost(
                     _action(

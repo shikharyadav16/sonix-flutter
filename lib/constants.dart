@@ -370,6 +370,27 @@ static const List<Color> userNameGradientColors = [
   static const int jarvisMaxSpeechDurationSeconds = 11;
   static const int jarvisRequestTimeoutSeconds = 10;
 
+  // ---------------------------------------------------------------------------
+  // 13. AUTHENTICATION & BACKEND CONFIGURATION
+  // ---------------------------------------------------------------------------
+
+  /// Base URL for the Sonix Node.js authentication backend.
+  /// Override with: --dart-define=AUTH_API_BASE_URL=https://your-api.example.com
+  /// Default uses the Android emulator loopback alias for localhost:4000.
+  static const String authApiBaseUrl = String.fromEnvironment(
+    'AUTH_API_BASE_URL',
+    defaultValue: 'http://10.0.2.2:4000',
+  );
+
+  /// Google Cloud Web application OAuth Client ID (must match
+  /// GOOGLE_WEB_CLIENT_ID in the Node.js backend .env).
+  /// Override with: --dart-define=GOOGLE_WEB_CLIENT_ID=xxxx.apps.googleusercontent.com
+  static const String googleWebClientId = String.fromEnvironment(
+    'GOOGLE_WEB_CLIENT_ID',
+    defaultValue:
+        '957964467813-uro21jmabpecul4posvc81su8vd6gtd6.apps.googleusercontent.com',
+  );
+
 }
 
 /// Text input formatter that enforces both first name (<= 18 chars) and

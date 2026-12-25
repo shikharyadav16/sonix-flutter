@@ -10,6 +10,7 @@ class _SettingsBottomSheet extends StatefulWidget {
   final VoidCallback onCancelSleepTimer;
   final Future<void> Function(String quality) onQualityChanged;
   final Future<void> Function(String language) onLanguageChanged;
+  final Future<void> Function()? onSignOut;
 
   const _SettingsBottomSheet({
     required this.userProfile,
@@ -21,6 +22,7 @@ class _SettingsBottomSheet extends StatefulWidget {
     required this.onCancelSleepTimer,
     required this.onQualityChanged,
     required this.onLanguageChanged,
+    this.onSignOut,
   });
 
   @override
@@ -120,10 +122,13 @@ class _SettingsBottomSheetState extends State<_SettingsBottomSheet> {
                 initialValue: age == 0 ? '' : '$age',
                 keyboardType: TextInputType.number,
                 inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                decoration: const InputDecoration(labelText: 'Age'),
+                decoration: const InputDecoration(
+                  labelText: 'Age (optional)',
+                ),
                 onChanged: (value) => age = int.tryParse(value) ?? 0,
-                validator: (_) =>
-                    age < 5 || age > 120 ? 'Enter an age from 5 to 120' : null,
+                validator: (_) => age != 0 && (age < 5 || age > 120)
+                    ? 'Enter an age from 5 to 120'
+                    : null,
               ),
             ],
           ),
@@ -146,7 +151,8 @@ class _SettingsBottomSheetState extends State<_SettingsBottomSheet> {
     await widget.onSaveProfile(name, age);
     if (mounted) {
       setState(
-        () => _profile = UserProfile(name: name, age: age, language: _language),
+        () => _profile = (_profile ?? UserProfile(name: name, age: age))
+            .copyWith(name: name, age: age, language: _language),
       );
     }
   }
@@ -347,6 +353,10 @@ class _SettingsBottomSheetState extends State<_SettingsBottomSheet> {
                         radius: 25,
                         backgroundColor: p.accent,
                         foregroundColor: p.onAccent,
+                        foregroundImage:
+                            (_profile?.photoUrl.isNotEmpty ?? false)
+                            ? NetworkImage(_profile!.photoUrl)
+                            : null,
                         child: Text(
                           name.isEmpty
                               ? 'S'
@@ -368,7 +378,11 @@ class _SettingsBottomSheetState extends State<_SettingsBottomSheet> {
                         ),
                       ),
                       subtitle: Text(
-                        'Edit profile',
+                        (_profile?.email.isNotEmpty ?? false)
+                            ? _profile!.email
+                            : 'Edit profile',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: TextStyle(color: p.secondary, fontSize: 13),
                       ),
                       trailing: Icon(
@@ -652,6 +666,53 @@ class _SettingsBottomSheetState extends State<_SettingsBottomSheet> {
                               ),
                             );
                           },
+                        ),
+                      ]),
+                    if (widget.onSignOut != null)
+                      section('Account', [
+                        ListTile(
+                          onTap: () async {
+                            final confirm = await showDialog<bool>(
+                              context: context,
+                              builder: (ctx) => AlertDialog(
+                                title: const Text('Sign out?'),
+                                content: const Text(
+                                  'You will need to sign in with Google again to access Sonix Music.',
+                                ),
+                                actions: [
+                                  TextButton(
+                                    onPressed: () => Navigator.pop(ctx, false),
+                                    child: const Text('Cancel'),
+                                  ),
+                                  FilledButton(
+                                    onPressed: () => Navigator.pop(ctx, true),
+                                    child: const Text('Sign out'),
+                                  ),
+                                ],
+                              ),
+                            );
+                            if (confirm != true || !context.mounted) return;
+                            Navigator.pop(context);
+                            await widget.onSignOut!();
+                          },
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 16,
+                            vertical: 2,
+                          ),
+                          leading: Icon(
+                            PhosphorIconsRegular.signOut,
+                            color: AppConstants.colorAccentRed,
+                            size: 22,
+                          ),
+                          minLeadingWidth: 22,
+                          title: const Text(
+                            'Sign out',
+                            style: TextStyle(
+                              color: AppConstants.colorAccentRed,
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
                         ),
                       ]),
                   ],

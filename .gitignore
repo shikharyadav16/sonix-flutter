@@ -26,8 +26,11 @@ migrate_working_dir/
 .env
 .env.*
 !.env.example
+client_secret*.json
+*service-account*.json
 *.p12
 *.pem
+*.key
 *.mobileprovision
 key.properties
 **/key.properties
@@ -51,6 +54,9 @@ key.properties
 # Flutter / Dart / Pub
 **/doc/api/
 **/ios/Flutter/.last_build_id
+**/ios/Pods/
+**/ios/.symlinks/
+**/macos/Pods/
 .dart_tool/
 .flutter-plugins
 .flutter-plugins-dependencies
@@ -67,6 +73,8 @@ key.properties
 /windows/flutter/ephemeral/
 /linux/flutter/ephemeral/
 /macos/Flutter/ephemeral/
+*.hprof
+*.crashlog
 
 # Build outputs & binaries
 *.apk

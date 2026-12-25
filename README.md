@@ -1,6 +1,6 @@
 # Sonix — Modern Music Player App
 
-Sonix (`v3.0.3+7`, Android ID `com.shikhar.sonix`) is a feature-rich music player built with Flutter. It blends fluid animations, dynamic ambient gradient lighting extracted from album artwork, real-time synchronized lyrics, 19 selectable player themes/editions, custom playlists, background downloads, and an offline wake-word voice assistant (`Jarvis`).
+Sonix (`v3.0.3+7`, Android ID `com.shikhar.sonix`) is a feature-rich music player built with Flutter. It blends fluid animations, dynamic ambient gradient lighting extracted from album artwork, real-time synchronized lyrics, 19 selectable player themes/editions, Google Sign-In backed by [`sonix-backend`](https://github.com/shikharyadav16/sonix-backend), major-version force-update checks, offline mode protections, custom playlists, background downloads, and an offline wake-word voice assistant (`Jarvis`).
 
 ---
 
@@ -73,10 +73,28 @@ Sonix (`v3.0.3+7`, Android ID `com.shikhar.sonix`) is a feature-rich music playe
 - **Eleven Presets**: Flat, Bass Boost, Rock, Pop, Electronic, Hip Hop, Jazz, Classical, Vocal Boost, Acoustic, and Deep Bass (plus automatic Custom detection).
 - **Persistent Settings**: Enabled state, preset, per-band gains, and bass boost level persist across launches.
 
-### 11. Sleep Timer, Onboarding & Background Audio
+### 11. Google Sign-In & Onboarding
+
+- **Cross-Dissolving Cover Showcase**: Onboarding features a curated looping hero slideshow (`assets/onboarding/`, 800 ms cross-dissolve) paired with an overlapping dark sheet.
+- **Google Authentication**: Required **Continue with Google** login (via `google_sign_in`) verified server-side by [`sonix-backend`](https://github.com/shikharyadav16/sonix-backend), which issues a session JWT and stores user profiles in MongoDB.
+- **Music Language Preference**: Choose `English` or `Hindi` during onboarding and sync changes later from Settings.
+- **Account Management**: Displays the user's Google avatar and email in Settings, supports signing out cleanly, and keeps Age optional in Edit Profile.
+
+### 12. Major-Version Force Update
+
+- **Server-Driven Check**: Calls `GET /api/app/version` on launch, reconnect, and resume to fetch `latestVersion`, `updateUrl`, and `message`.
+- **Major Updates Only**: Triggers only when the server's major version exceeds the installed major version (e.g. `1.1.3 → 2.0.0`, `3.0.3 → 4.0.0`). Minor and patch updates open normally.
+- **Adaptive Fullscreen Gate**: Renders a Light/Dark adaptive `UpdateRequiredScreen` matching the signup layout, redirects **Update Now** to the official website URL from the server, blocks back navigation, and caches confirmed mismatches so toggling offline cannot bypass the update.
+
+### 13. Offline Mode & Automatic Reconnect
+
+- **Real Internet Detection**: Uses `connectivity_plus` plus `generate_204` reachability probes to verify actual internet access (not just Wi-Fi association).
+- **Buttonless No Internet Screen**: Displays `NoInternetScreen` (matching Light/Dark themes with zero buttons) when offline and automatically re-checks the server version the moment connectivity returns.
+- **Scoped Offline Access**: When offline, online-only features (Home, Search, Liked Songs, My Playlists, online albums/artists/playlists, Jarvis voice search, downloads, online streaming/lyrics, and Google Sign-In) are blocked, while **Offline Songs**, **Equalizer**, and **Settings** remain usable for signed-in users across all 19 themes (via an offline dock where needed).
+
+### 14. Sleep Timer & Background Audio
 
 - **Sleep Timer**: Custom hours/minutes input, quick presets (`15 min`, `30 min`, `1 hr`), live countdown, and auto-pause.
-- **Onboarding & Profile**: First-time setup for name, age, and preferred music language (English/Hindi), editable later in Settings.
 - **Background Audio & MediaSession**: Full notification and lock-screen controls via `audio_service`, with Windows desktop support via `just_audio_windows` and `audio_service_win`.
 
 ---
@@ -84,6 +102,8 @@ Sonix (`v3.0.3+7`, Android ID `com.shikhar.sonix`) is a feature-rich music playe
 ## Technology Stack
 
 - **Framework**: [Flutter](https://flutter.dev/) (Dart SDK `^3.12.0`)
+- **Authentication & Backend**: [`google_sign_in`](https://pub.dev/packages/google_sign_in) + [`sonix-backend`](https://github.com/shikharyadav16/sonix-backend) (Node.js, Express, MongoDB, JWT)
+- **Connectivity & App Updates**: [`connectivity_plus`](https://pub.dev/packages/connectivity_plus), [`package_info_plus`](https://pub.dev/packages/package_info_plus), [`url_launcher`](https://pub.dev/packages/url_launcher)
 - **Audio Engine**: [`just_audio`](https://pub.dev/packages/just_audio), [`just_audio_windows`](https://pub.dev/packages/just_audio_windows)
 - **Background Audio**: [`audio_service`](https://pub.dev/packages/audio_service), [`audio_service_win`](https://pub.dev/packages/audio_service_win)
 - **Offline Wake Word**: [`onnxruntime-android`](https://onnxruntime.ai/) (`1.18.0`) + [openWakeWord](https://github.com/dscripka/openWakeWord) v0.5.1 ONNX models
@@ -98,9 +118,17 @@ Sonix (`v3.0.3+7`, Android ID `com.shikhar.sonix`) is a feature-rich music playe
 
 ## Architecture Overview
 
-### API & Media URL Decryption
+### Auth & App Version Backend
 
-Sonix communicates directly with JioSaavn's public API with no backend server:
+Sonix pairs with [`sonix-backend`](https://github.com/shikharyadav16/sonix-backend) for:
+
+- `POST /api/auth/google` — verifies Google ID tokens and issues a session JWT
+- `PATCH /api/auth/preferences` — syncs music language (`English` / `Hindi`)
+- `GET /api/app/version` — serves `latestVersion`, `updateUrl`, and `message` for major-version force updates
+
+### Music Catalog & Media URL Decryption
+
+Music metadata and streaming are fetched directly from JioSaavn's public API:
 
 - **Base endpoint**: `https://www.jiosaavn.com/api.php`
 - **Context string**: `ctx=web6dot0&api_version=4&_format=json&_marker=0`
@@ -130,14 +158,15 @@ Encrypted media URLs are decrypted client-side using Triple-DES (ECB, key `38346
 
 - [Flutter SDK](https://docs.flutter.dev/get-started/install) (Dart `^3.12.0` or newer)
 - Android Studio / Android SDK (or Windows/iOS toolchain for target platform)
+- Running instance of [`sonix-backend`](https://github.com/shikharyadav16/sonix-backend) for Google Sign-In and version checks
 - Release signing config (`android/key.properties` and keystore — ignored by git) if building Android release APKs/AABs
 
 ### Installation & Running
 
 1. **Clone the repository:**
    ```bash
-   git clone https://github.com/shikharyadav16/sonix-flutter.git
-   cd sonix-flutter
+   git clone https://github.com/shikharyadav16/sonix-app.git
+   cd sonix-app
    ```
 
 2. **Install dependencies:**
@@ -145,20 +174,29 @@ Encrypted media URLs are decrypted client-side using Triple-DES (ECB, key `38346
    flutter pub get
    ```
 
-3. **Run on a connected device:**
+3. **Run on a connected device or emulator:**
    ```bash
    flutter run
    ```
+   To point to a custom backend URL or OAuth Web Client ID:
+   ```bash
+   flutter run \
+     --dart-define=AUTH_API_BASE_URL=https://your-api.example.com \
+     --dart-define=GOOGLE_WEB_CLIENT_ID=<your-web-client-id>.apps.googleusercontent.com
+   ```
+   *(For local Android emulator testing, `AUTH_API_BASE_URL` defaults to `http://10.0.2.2:4000`. For a physical device via `adb reverse tcp:4000 tcp:4000`, pass `--dart-define=AUTH_API_BASE_URL=http://127.0.0.1:4000`.)*
 
 ### Android Permissions & Services
 
 Key permissions declared in `android/app/src/main/AndroidManifest.xml`:
 
-- `INTERNET`, `WAKE_LOCK`
+- `INTERNET`, `ACCESS_NETWORK_STATE`, `WAKE_LOCK`
 - `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MEDIA_PLAYBACK`, `FOREGROUND_SERVICE_MICROPHONE`
 - `RECORD_AUDIO` (for Jarvis wake-word & voice search)
 - `POST_NOTIFICATIONS`
 - `READ_MEDIA_AUDIO`, `READ_EXTERNAL_STORAGE`, `WRITE_EXTERNAL_STORAGE`, `MANAGE_EXTERNAL_STORAGE`
+
+Package visibility `<queries>` include `ACTION_VIEW` for `https`/`http` links (used by the force-update website redirect) and `RecognitionService`.
 
 Registered services/receivers:
 
@@ -166,20 +204,32 @@ Registered services/receivers:
 - `com.ryanheise.audioservice.MediaButtonReceiver`
 - `.JarvisWakeWordService` (`microphone` / `RecognitionService`)
 
+`android/app/src/main/res/xml/network_security_config.xml` enforces HTTPS by default while permitting cleartext HTTP only for `127.0.0.1` and `localhost` for local `adb reverse` testing.
+
 ---
 
 ## Project Structure
 
 ```text
-sonix-flutter/
-├── android/app/src/main/kotlin/com/example/song_player_mobile/
-│   ├── MainActivity.kt          # MediaStore scan, downloads & Jarvis channels
-│   ├── JarvisWakeWordService.kt # Foreground wake-word & recognition service
-│   └── OpenWakeWordEngine.kt    # ONNX Runtime openWakeWord inference engine
-├── assets/fonts/                # Bundled font families & licenses
+sonix-app/
+├── android/app/src/main/
+│   ├── kotlin/com/example/song_player_mobile/
+│   │   ├── MainActivity.kt          # MediaStore scan, downloads & Jarvis channels
+│   │   ├── JarvisWakeWordService.kt # Foreground wake-word & recognition service
+│   │   └── OpenWakeWordEngine.kt    # ONNX Runtime openWakeWord inference engine
+│   └── res/xml/
+│       └── network_security_config.xml # HTTPS default + localhost debug override
+├── assets/
+│   ├── fonts/                   # Bundled font families & licenses
+│   └── onboarding/              # Cover images for onboarding, update & offline screens
 ├── lib/
-│   ├── main.dart                # App entrypoint, state, playback & home UI
-│   ├── onboarding_screen.dart   # First-time user setup screen
+│   ├── main.dart                # App entrypoint, state, startup gate & home UI
+│   ├── onboarding_screen.dart   # Google Sign-In + language onboarding screen
+│   ├── update_required_screen.dart # Major-version force update screen
+│   ├── no_internet_screen.dart  # Buttonless offline gate screen
+│   ├── app_update_service.dart  # Major-version check & cached mismatch handling
+│   ├── auth_service.dart        # Google Sign-In & backend JWT session service
+│   ├── connectivity_service.dart # Real internet probe & auto-reconnect monitor
 │   ├── audio_handler.dart       # audio_service background handler
 │   ├── audio_quality.dart       # Bitrate selection & local audio helpers
 │   ├── crossfade_player.dart    # Dual AudioPlayer equal-power crossfade engine
@@ -190,7 +240,7 @@ sonix-flutter/
 │   ├── jarvis_voice_sheet.dart  # Interactive voice assistant modal sheet
 │   ├── playlists.dart           # Personal playlists management
 │   ├── search.dart              # Global search UI
-│   ├── settings.dart            # Profile, quality, wake word & sleep timer
+│   ├── settings.dart            # Profile, quality, wake word, sleep timer & sign out
 │   ├── song_options.dart        # Per-track actions sheet
 │   ├── user_storage.dart        # SharedPreferences persistence layer
 │   ├── themes/                  # Player styles, editions, library & transitions
@@ -198,6 +248,7 @@ sonix-flutter/
 │   ├── greetings/               # Bundled Jarvis greeting audio clips
 │   ├── request/                 # Bundled Jarvis search-acknowledgement clips
 │   └── incorrect_response/      # Bundled Jarvis fallback response clips
+├── test/widget_test.dart        # Widget & unit tests
 ├── pubspec.yaml                 # Dependencies, fonts & bundled assets
 └── README.md                    # Documentation
 ```
@@ -223,6 +274,8 @@ Key tunable values in `lib/constants.dart`:
 | `defaultTheme` | `dark` | Startup theme mode |
 | `jarvisMaxSpeechDurationSeconds` | `11` | Max voice listening duration |
 | `jarvisRequestTimeoutSeconds` | `10` | Catalog lookup timeout for voice search |
+| `authApiBaseUrl` | `http://10.0.2.2:4000` | Backend URL (`--dart-define=AUTH_API_BASE_URL`) |
+| `googleWebClientId` | OAuth Web Client ID | Google Sign-In server client ID (`--dart-define=GOOGLE_WEB_CLIENT_ID`) |
 
 ---
 
@@ -231,11 +284,13 @@ Key tunable values in `lib/constants.dart`:
 | Issue | Resolution |
 | --- | --- |
 | Notification does not appear | Verify `FOREGROUND_SERVICE_MEDIA_PLAYBACK` and `POST_NOTIFICATIONS` permissions and confirm `AudioService` is registered. |
-| No audio in release builds | Verify `INTERNET` permission and cleartext traffic allowances for legacy CDN hosts. |
+| No audio in release builds | Verify `INTERNET` permission and confirm audio URLs use HTTPS (or update `network_security_config.xml` if needed). |
 | Offline scan returns no results | Grant `READ_MEDIA_AUDIO` (Android 13+) or storage permission on older versions, then re-scan. |
 | Crossfade feels choppy | Increase `prefetchLeadSeconds` in `lib/constants.dart`. |
 | Lyrics are not synced | Ensure the device can reach `lrclib.net`. |
 | Jarvis wake word does not trigger | Grant `RECORD_AUDIO`, verify the foreground microphone service is allowed, and adjust sensitivity in Settings. |
+| Google Sign-In fails on release APK | Register your release keystore's SHA-1 fingerprint in Google Cloud Console for `com.shikhar.sonix` and verify `GOOGLE_WEB_CLIENT_ID` matches the backend. |
+| Force update screen does not trigger | Only **major** version bumps (`latestMajor > installedMajor`) trigger force updates; verify `GET /api/app/version` is reachable. |
 
 ---
 
@@ -249,4 +304,4 @@ Key tunable values in `lib/constants.dart`:
 
 ## Acknowledgements
 
-Built with `just_audio`, `audio_service`, `palette_generator`, `dart_des`, `phosphor_icons`, `google_fonts`, `file_picker`, `http`, `onnxruntime-android`, openWakeWord, LRCLIB, and JioSaavn.
+Built with `just_audio`, `audio_service`, `google_sign_in`, `connectivity_plus`, `package_info_plus`, `url_launcher`, `palette_generator`, `dart_des`, `phosphor_icons`, `google_fonts`, `file_picker`, `http`, `onnxruntime-android`, openWakeWord, LRCLIB, and JioSaavn.

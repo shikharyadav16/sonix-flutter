@@ -6,20 +6,37 @@ import 'constants.dart';
 class UserProfile {
   const UserProfile({
     required this.name,
-    required this.age,
+    this.age = 0,
     this.language = 'English',
+    this.email = '',
+    this.photoUrl = '',
+    this.googleId = '',
   });
 
   final String name;
   final int age;
   final String language;
+  final String email;
+  final String photoUrl;
+  final String googleId;
 
-  UserProfile copyWith({String? name, int? age, String? language}) =>
-      UserProfile(
-        name: name ?? this.name,
-        age: age ?? this.age,
-        language: language ?? this.language,
-      );
+  bool get isGoogleAccount => email.isNotEmpty || googleId.isNotEmpty;
+
+  UserProfile copyWith({
+    String? name,
+    int? age,
+    String? language,
+    String? email,
+    String? photoUrl,
+    String? googleId,
+  }) => UserProfile(
+    name: name ?? this.name,
+    age: age ?? this.age,
+    language: language ?? this.language,
+    email: email ?? this.email,
+    photoUrl: photoUrl ?? this.photoUrl,
+    googleId: googleId ?? this.googleId,
+  );
 }
 
 class UserStorage {
@@ -27,6 +44,10 @@ class UserStorage {
   static const _keyUserName = 'sonix_user_name';
   static const _keyUserAge = 'sonix_user_age';
   static const _keyUserLanguage = 'sonix_user_language';
+  static const _keyUserEmail = 'sonix_user_email';
+  static const _keyUserPhotoUrl = 'sonix_user_photo_url';
+  static const _keyUserGoogleId = 'sonix_user_google_id';
+  static const _keyAuthToken = 'sonix_auth_token';
 
   static Future<bool> isOnboardingComplete() async {
     try {
@@ -39,8 +60,12 @@ class UserStorage {
 
   static Future<void> saveProfile({
     required String name,
-    required int age,
+    int age = 0,
     String language = 'English',
+    String? email,
+    String? photoUrl,
+    String? googleId,
+    String? authToken,
   }) async {
     final prefs = await SharedPreferences.getInstance();
     String cleanName = name.trim();
@@ -50,7 +75,45 @@ class UserStorage {
     await prefs.setString(_keyUserName, cleanName);
     await prefs.setInt(_keyUserAge, age);
     await prefs.setString(_keyUserLanguage, language);
+    if (email != null) {
+      await prefs.setString(_keyUserEmail, email.trim());
+    }
+    if (photoUrl != null) {
+      await prefs.setString(_keyUserPhotoUrl, photoUrl.trim());
+    }
+    if (googleId != null) {
+      await prefs.setString(_keyUserGoogleId, googleId.trim());
+    }
+    if (authToken != null) {
+      await prefs.setString(_keyAuthToken, authToken.trim());
+    }
     await prefs.setBool(_keyOnboardingDone, true);
+  }
+
+  static Future<String?> getAuthToken() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final token = prefs.getString(_keyAuthToken);
+      return (token == null || token.isEmpty) ? null : token;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> saveAuthToken(String token) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_keyAuthToken, token.trim());
+  }
+
+  static Future<void> signOutAccount() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_keyOnboardingDone);
+    await prefs.remove(_keyUserName);
+    await prefs.remove(_keyUserAge);
+    await prefs.remove(_keyUserEmail);
+    await prefs.remove(_keyUserPhotoUrl);
+    await prefs.remove(_keyUserGoogleId);
+    await prefs.remove(_keyAuthToken);
   }
 
   static Future<String> getLanguage() async {
@@ -73,10 +136,20 @@ class UserStorage {
     try {
       final prefs = await SharedPreferences.getInstance();
       final name = prefs.getString(_keyUserName);
-      final age = prefs.getInt(_keyUserAge);
+      final age = prefs.getInt(_keyUserAge) ?? 0;
       final lang = prefs.getString(_keyUserLanguage) ?? 'English';
-      if (name != null && name.isNotEmpty && age != null) {
-        return UserProfile(name: name, age: age, language: lang);
+      final email = prefs.getString(_keyUserEmail) ?? '';
+      final photoUrl = prefs.getString(_keyUserPhotoUrl) ?? '';
+      final googleId = prefs.getString(_keyUserGoogleId) ?? '';
+      if (name != null && name.isNotEmpty) {
+        return UserProfile(
+          name: name,
+          age: age,
+          language: lang,
+          email: email,
+          photoUrl: photoUrl,
+          googleId: googleId,
+        );
       }
     } catch (_) {}
     return null;
@@ -188,6 +261,44 @@ class UserStorage {
   }
 
   static const _keyDownloads = 'sonix_pending_downloads';
+  static const _keyCachedUpdate = 'sonix_cached_update_required';
+
+  static Future<Map<String, dynamic>?> getCachedUpdateRequired() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_keyCachedUpdate);
+      if (raw == null || raw.isEmpty) return null;
+      final decoded = jsonDecode(raw);
+      return decoded is Map<String, dynamic> ? decoded : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> saveCachedUpdateRequired({
+    required String latestVersion,
+    required String updateUrl,
+    required String message,
+  }) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _keyCachedUpdate,
+        jsonEncode({
+          'latestVersion': latestVersion,
+          'updateUrl': updateUrl,
+          'message': message,
+        }),
+      );
+    } catch (_) {}
+  }
+
+  static Future<void> clearCachedUpdateRequired() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_keyCachedUpdate);
+    } catch (_) {}
+  }
 
   static Future<Map<String, dynamic>> pendingDownloads() async {
     final prefs = await SharedPreferences.getInstance();
@@ -493,6 +604,10 @@ class UserStorage {
     await prefs.remove(_keyUserName);
     await prefs.remove(_keyUserAge);
     await prefs.remove(_keyUserLanguage);
+    await prefs.remove(_keyUserEmail);
+    await prefs.remove(_keyUserPhotoUrl);
+    await prefs.remove(_keyUserGoogleId);
+    await prefs.remove(_keyAuthToken);
     await prefs.remove(_keyLikedSongs);
     await prefs.remove(_keyHistorySongs);
     await prefs.remove(_keyOfflineSongs);
