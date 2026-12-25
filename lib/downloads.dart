@@ -6,10 +6,6 @@ const _downloadChannel = MethodChannel(
 
 extension _Downloads on _SonixHomeState {
   Future<void> _download(Song song) async {
-    if (!widget.hasInternet) {
-      _message('Connect to the internet to download songs.');
-      return;
-    }
     if (_downloads.values.any((s) => s.id == song.id) ||
         !_preparingDownloads.add(song.id)) {
       _message('This song is already downloading');

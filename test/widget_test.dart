@@ -8,8 +8,6 @@ import 'package:song_player_mobile/jarvis_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:song_player_mobile/app_update_service.dart';
 import 'package:song_player_mobile/audio_handler.dart';
-import 'package:song_player_mobile/connectivity_service.dart';
-import 'package:song_player_mobile/no_internet_screen.dart';
 import 'package:song_player_mobile/update_required_screen.dart';
 import 'package:song_player_mobile/crossfade_player.dart';
 import 'package:song_player_mobile/main.dart';
@@ -128,7 +126,6 @@ Future<void> _start(
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(() async {
-    ConnectivityService.instance.overrideForTesting = true;
     AppUpdateService.instance.checkOverrideForTesting = () async => null;
     audioHandler = SonixAudioHandler(player: _Player());
     // Use the same glyph metrics as the app for layout and overflow checks.
@@ -483,49 +480,17 @@ void main() {
   });
 
   testWidgets(
-    'NoInternetScreen renders cleanly in light and dark themes with no buttons',
-    (tester) async {
-      for (final brightness in [Brightness.light, Brightness.dark]) {
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: ThemeData(brightness: brightness),
-            home: const NoInternetScreen(),
-          ),
-        );
-        await tester.pump(const Duration(milliseconds: 200));
-
-        expect(find.text('NO INTERNET'), findsOneWidget);
-        expect(
-          find.text(
-            "Something went wrong. Try refreshing the page or checking your internet connection. We'll see you in a moment!",
-          ),
-          findsOneWidget,
-        );
-        expect(find.text('Waiting for connection...'), findsOneWidget);
-        expect(find.byType(ElevatedButton), findsNothing);
-        expect(find.byType(OutlinedButton), findsNothing);
-        expect(find.byType(TextButton), findsNothing);
-        expect(find.byType(IconButton), findsNothing);
-        expect(tester.takeException(), isNull);
-      }
-      await tester.pumpWidget(const SizedBox.shrink());
-    },
-  );
-
-  testWidgets(
-    'Offline launch shows NoInternetScreen and reconnect checks version',
+    'Version gate caches forced update on unreachable and clears when up to date',
     (tester) async {
       addTearDown(() {
-        ConnectivityService.instance.setStateForTesting(true);
         AppUpdateService.instance.checkOverrideForTesting = () async => null;
         AppUpdateService.instance.resultOverrideForTesting = null;
       });
       SharedPreferences.setMockInitialValues({});
-      ConnectivityService.instance.setStateForTesting(false);
       AppUpdateService.instance.checkOverrideForTesting = () async =>
           const AppUpdateInfo(
-            installedVersion: '3.0.3',
-            latestVersion: '4.0.0',
+            installedVersion: '2.0.0',
+            latestVersion: '3.0.0',
             updateUrl: 'https://example.com',
             message: 'Download latest from official website.',
           );
@@ -533,105 +498,24 @@ void main() {
       await tester.pumpWidget(const SonixApp());
       await _advance(tester);
 
-      // Signed-out offline user gets fullscreen buttonless NoInternetScreen.
-      expect(find.byType(NoInternetScreen), findsOneWidget);
-      expect(find.text('NO INTERNET'), findsOneWidget);
-      expect(find.byType(ElevatedButton), findsNothing);
-      expect(find.byType(OutlinedButton), findsNothing);
-      expect(find.byType(TextButton), findsNothing);
-
-      // Internet turns on with version mismatch -> shows UpdateRequiredScreen.
-      ConnectivityService.instance.setStateForTesting(true);
-      await _advance(tester);
+      // Major mismatch locks into UpdateRequiredScreen.
       expect(find.byType(UpdateRequiredScreen), findsOneWidget);
-      expect(find.text('UPDATE REQUIRED'), findsOneWidget);
+      expect(find.text("It's time to update\nyour app."), findsOneWidget);
 
-      // Drops offline again -> back to NoInternetScreen.
-      ConnectivityService.instance.setStateForTesting(false);
-      await _advance(tester);
-      expect(find.byType(NoInternetScreen), findsOneWidget);
-
-      // Reconnects while version server is temporarily unreachable ->
+      // Resume while version endpoint is unreachable ->
       // cached forced update MUST NOT be bypassed!
       AppUpdateService.instance.resultOverrideForTesting = () async =>
           const UpdateCheckResult.unreachable();
-      ConnectivityService.instance.setStateForTesting(true);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await _advance(tester);
       expect(find.byType(UpdateRequiredScreen), findsOneWidget);
-      AppUpdateService.instance.resultOverrideForTesting = null;
 
-      // Drops offline again, then reconnects with matching version -> normal OnboardingScreen appears.
-      ConnectivityService.instance.setStateForTesting(false);
-      await _advance(tester);
+      // Resume once endpoint reports up to date -> normal OnboardingScreen appears.
+      AppUpdateService.instance.resultOverrideForTesting = null;
       AppUpdateService.instance.checkOverrideForTesting = () async => null;
-      ConnectivityService.instance.setStateForTesting(true);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await _advance(tester);
       expect(find.text('Continue with Google'), findsOneWidget);
-      await tester.pumpWidget(const SizedBox.shrink());
-    },
-  );
-
-  testWidgets(
-    'Signed-in offline blocks Home/Liked/My Playlists and keeps Offline/Equalizer/Settings',
-    (tester) async {
-      addTearDown(() {
-        ConnectivityService.instance.setStateForTesting(true);
-        AppUpdateService.instance.checkOverrideForTesting = () async => null;
-        AppUpdateService.instance.resultOverrideForTesting = null;
-      });
-      tester.view.devicePixelRatio = 1;
-      tester.view.physicalSize = const Size(390, 844);
-      addTearDown(tester.view.reset);
-      SharedPreferences.setMockInitialValues({});
-      await UserStorage.saveProfile(name: 'Maya', age: 22);
-      ConnectivityService.instance.setStateForTesting(false);
-      AppUpdateService.instance.checkOverrideForTesting = () async => null;
-
-      await tester.pumpWidget(const SonixApp());
-      await _advance(tester);
-
-      // Home shows embedded buttonless NoInternetScreen on default Mono theme.
-      expect(find.byType(NoInternetScreen), findsOneWidget);
-      expect(find.text('NO INTERNET'), findsOneWidget);
-
-      // Offline Songs is reachable from the offline dock.
-      await _tap(tester, find.byTooltip('Offline'));
-      expect(find.byType(NoInternetScreen), findsNothing);
-      expect(find.text('Offline Songs'), findsWidgets);
-
-      // Library menu shows My Playlists and Liked Songs locked, while
-      // Equalizer & Settings remain usable.
-      await _tap(tester, find.byTooltip('Library'));
-      expect(find.text('Requires internet'), findsNWidgets(2));
-      await _tap(tester, find.text('My Playlists'));
-      expect(
-        find.text('Connect to the internet to access My Playlists.'),
-        findsOneWidget,
-      );
-
-      // Dismiss the snackbar covering the dock, then verify Liked Songs is blocked.
-      await tester.pump(const Duration(seconds: 3));
-      await _advance(tester);
-      await _tap(tester, find.byTooltip('Library'));
-      await _tap(tester, find.text('Liked Songs'));
-      expect(find.byType(NoInternetScreen), findsOneWidget);
-
-      // Equalizer opens cleanly offline.
-      await _tap(tester, find.byTooltip('Library'));
-      await _tap(tester, find.text('Equalizer'));
-      expect(find.text('Equalizer'), findsWidgets);
-      await tester.binding.handlePopRoute();
-      await _advance(tester);
-
-      // Settings opens cleanly offline.
-      await _tap(tester, find.byTooltip('Settings'));
-      expect(find.text('Settings'), findsWidgets);
-      await _tap(tester, find.byTooltip('Close'));
-
-      // Internet returns -> normal Home screen unlocks automatically.
-      ConnectivityService.instance.setStateForTesting(true);
-      await _advance(tester);
-      expect(find.byType(NoInternetScreen), findsNothing);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );

@@ -1,6 +1,6 @@
 # Sonix — Modern Music Player App
 
-Sonix (`v2.0.0+8`, Android ID `com.shikhar.sonix`) is a feature-rich music player built with Flutter. It blends fluid animations, dynamic ambient gradient lighting extracted from album artwork, real-time synchronized lyrics, 19 selectable player themes/editions, Google Sign-In backed by [`sonix-backend`](https://github.com/shikharyadav16/sonix-backend), major-version force-update checks, offline mode protections, custom playlists, background downloads, and an offline wake-word voice assistant (`Jarvis`).
+Sonix (`v2.0.0+8`, Android ID `com.shikhar.sonix`) is a feature-rich music player built with Flutter. It blends fluid animations, dynamic ambient gradient lighting extracted from album artwork, real-time synchronized lyrics, 19 selectable player themes/editions, Google Sign-In backed by [`sonix-backend`](https://github.com/shikharyadav16/sonix-backend), major-version force-update checks, custom playlists, background downloads, and an offline wake-word voice assistant (`Jarvis`).
 
 ---
 
@@ -82,17 +82,11 @@ Sonix (`v2.0.0+8`, Android ID `com.shikhar.sonix`) is a feature-rich music playe
 
 ### 12. Major-Version Force Update
 
-- **Static Cloudflare Pages Check**: Fetches a static `version.js` (or `version.json`) file hosted on Cloudflare Pages (`VERSION_CHECK_URL`) on launch, reconnect, and resume to read `latestVersion`, `updateUrl`, and `message` without hitting the auth server.
+- **Static Cloudflare Pages Check**: Fetches a static `version.js` (or `version.json`) file hosted on Cloudflare Pages (`VERSION_CHECK_URL`) on launch and resume to read `latestVersion`, `updateUrl`, and `message` without hitting the auth server.
 - **Major Updates Only**: Triggers only when the server's major version exceeds the installed major version (e.g. `1.1.3 → 2.0.0`, `2.0.0 → 3.0.0`). Minor and patch updates open normally.
-- **Adaptive Fullscreen Gate**: Renders a Light/Dark adaptive `UpdateRequiredScreen` matching the signup layout, redirects **Update Now** to the official website URL from the server, blocks back navigation, and caches confirmed mismatches so toggling offline cannot bypass the update.
+- **Adaptive Fullscreen Gate**: Renders a Light/Dark adaptive `UpdateRequiredScreen` matching the signup layout, redirects **Update Now** to the official website URL from the server, blocks back navigation, and caches confirmed mismatches so failed checks cannot bypass the update.
 
-### 13. Offline Mode & Automatic Reconnect
-
-- **Real Internet Detection**: Uses `connectivity_plus` plus `generate_204` reachability probes to verify actual internet access (not just Wi-Fi association).
-- **Buttonless No Internet Screen**: Displays `NoInternetScreen` (matching Light/Dark themes with zero buttons) when offline and automatically re-checks the server version the moment connectivity returns.
-- **Scoped Offline Access**: When offline, online-only features (Home, Search, Liked Songs, My Playlists, online albums/artists/playlists, Jarvis voice search, downloads, online streaming/lyrics, and Google Sign-In) are blocked, while **Offline Songs**, **Equalizer**, and **Settings** remain usable for signed-in users across all 19 themes (via an offline dock where needed).
-
-### 14. Sleep Timer & Background Audio
+### 13. Sleep Timer & Background Audio
 
 - **Sleep Timer**: Custom hours/minutes input, quick presets (`15 min`, `30 min`, `1 hr`), live countdown, and auto-pause.
 - **Background Audio & MediaSession**: Full notification and lock-screen controls via `audio_service`, with Windows desktop support via `just_audio_windows` and `audio_service_win`.
@@ -103,7 +97,7 @@ Sonix (`v2.0.0+8`, Android ID `com.shikhar.sonix`) is a feature-rich music playe
 
 - **Framework**: [Flutter](https://flutter.dev/) (Dart SDK `^3.12.0`)
 - **Authentication & Backend**: [`google_sign_in`](https://pub.dev/packages/google_sign_in) + [`sonix-backend`](https://github.com/shikharyadav16/sonix-backend) (Node.js, Express, MongoDB, JWT)
-- **Connectivity & App Updates**: [`connectivity_plus`](https://pub.dev/packages/connectivity_plus), [`package_info_plus`](https://pub.dev/packages/package_info_plus), [`url_launcher`](https://pub.dev/packages/url_launcher)
+- **App Updates**: [`package_info_plus`](https://pub.dev/packages/package_info_plus), [`url_launcher`](https://pub.dev/packages/url_launcher)
 - **Audio Engine**: [`just_audio`](https://pub.dev/packages/just_audio), [`just_audio_windows`](https://pub.dev/packages/just_audio_windows)
 - **Background Audio**: [`audio_service`](https://pub.dev/packages/audio_service), [`audio_service_win`](https://pub.dev/packages/audio_service_win)
 - **Offline Wake Word**: [`onnxruntime-android`](https://onnxruntime.ai/) (`1.18.0`) + [openWakeWord](https://github.com/dscripka/openWakeWord) v0.5.1 ONNX models
@@ -192,7 +186,7 @@ Encrypted media URLs are decrypted client-side using Triple-DES (ECB, key `38346
 
 Key permissions declared in `android/app/src/main/AndroidManifest.xml`:
 
-- `INTERNET`, `ACCESS_NETWORK_STATE`, `WAKE_LOCK`
+- `INTERNET`, `WAKE_LOCK`
 - `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MEDIA_PLAYBACK`, `FOREGROUND_SERVICE_MICROPHONE`
 - `RECORD_AUDIO` (for Jarvis wake-word & voice search)
 - `POST_NOTIFICATIONS`
@@ -223,15 +217,13 @@ sonix-app/
 │       └── network_security_config.xml # HTTPS default + localhost debug override
 ├── assets/
 │   ├── fonts/                   # Bundled font families & licenses
-│   └── onboarding/              # Cover images for onboarding, update & offline screens
+│   └── onboarding/              # Cover images for onboarding & update screens
 ├── lib/
 │   ├── main.dart                # App entrypoint, state, startup gate & home UI
 │   ├── onboarding_screen.dart   # Google Sign-In + language onboarding screen
 │   ├── update_required_screen.dart # Major-version force update screen
-│   ├── no_internet_screen.dart  # Buttonless offline gate screen
 │   ├── app_update_service.dart  # Major-version check & cached mismatch handling
 │   ├── auth_service.dart        # Google Sign-In & backend JWT session service
-│   ├── connectivity_service.dart # Real internet probe & auto-reconnect monitor
 │   ├── audio_handler.dart       # audio_service background handler
 │   ├── audio_quality.dart       # Bitrate selection & local audio helpers
 │   ├── crossfade_player.dart    # Dual AudioPlayer equal-power crossfade engine
@@ -308,4 +300,4 @@ Key tunable values in `lib/constants.dart`:
 
 ## Acknowledgements
 
-Built with `just_audio`, `audio_service`, `google_sign_in`, `connectivity_plus`, `package_info_plus`, `url_launcher`, `palette_generator`, `dart_des`, `phosphor_icons`, `google_fonts`, `file_picker`, `http`, `onnxruntime-android`, openWakeWord, LRCLIB, and JioSaavn.
+Built with `just_audio`, `audio_service`, `google_sign_in`, `package_info_plus`, `url_launcher`, `palette_generator`, `dart_des`, `phosphor_icons`, `google_fonts`, `file_picker`, `http`, `onnxruntime-android`, openWakeWord, LRCLIB, and JioSaavn.

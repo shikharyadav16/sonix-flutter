@@ -4,7 +4,6 @@
 
 list(APPEND FLUTTER_PLUGIN_LIST
   audio_service_win
-  connectivity_plus
   just_audio_windows
   url_launcher_windows
 )
