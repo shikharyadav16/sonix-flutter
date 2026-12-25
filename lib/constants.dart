@@ -374,12 +374,11 @@ static const List<Color> userNameGradientColors = [
   // 13. AUTHENTICATION & BACKEND CONFIGURATION
   // ---------------------------------------------------------------------------
 
-  /// Base URL for the Sonix Node.js authentication backend.
+  /// Base URL for the Sonix Node.js authentication and app-config backend.
   /// Override with: --dart-define=AUTH_API_BASE_URL=https://your-api.example.com
-  /// Default uses the Android emulator loopback alias for localhost:4000.
   static const String authApiBaseUrl = String.fromEnvironment(
     'AUTH_API_BASE_URL',
-    defaultValue: 'http://10.0.2.2:4000',
+    defaultValue: 'https://api-music-sonix.onrender.com',
   );
 
   /// Google Cloud Web application OAuth Client ID (must match

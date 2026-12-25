@@ -1,6 +1,6 @@
 # Sonix — Modern Music Player App
 
-Sonix (`v3.0.3+7`, Android ID `com.shikhar.sonix`) is a feature-rich music player built with Flutter. It blends fluid animations, dynamic ambient gradient lighting extracted from album artwork, real-time synchronized lyrics, 19 selectable player themes/editions, Google Sign-In backed by [`sonix-backend`](https://github.com/shikharyadav16/sonix-backend), major-version force-update checks, offline mode protections, custom playlists, background downloads, and an offline wake-word voice assistant (`Jarvis`).
+Sonix (`v2.0.0+8`, Android ID `com.shikhar.sonix`) is a feature-rich music player built with Flutter. It blends fluid animations, dynamic ambient gradient lighting extracted from album artwork, real-time synchronized lyrics, 19 selectable player themes/editions, Google Sign-In backed by [`sonix-backend`](https://github.com/shikharyadav16/sonix-backend), major-version force-update checks, offline mode protections, custom playlists, background downloads, and an offline wake-word voice assistant (`Jarvis`).
 
 ---
 
@@ -83,7 +83,7 @@ Sonix (`v3.0.3+7`, Android ID `com.shikhar.sonix`) is a feature-rich music playe
 ### 12. Major-Version Force Update
 
 - **Server-Driven Check**: Calls `GET /api/app/version` on launch, reconnect, and resume to fetch `latestVersion`, `updateUrl`, and `message`.
-- **Major Updates Only**: Triggers only when the server's major version exceeds the installed major version (e.g. `1.1.3 → 2.0.0`, `3.0.3 → 4.0.0`). Minor and patch updates open normally.
+- **Major Updates Only**: Triggers only when the server's major version exceeds the installed major version (e.g. `1.1.3 → 2.0.0`, `2.0.0 → 3.0.0`). Minor and patch updates open normally.
 - **Adaptive Fullscreen Gate**: Renders a Light/Dark adaptive `UpdateRequiredScreen` matching the signup layout, redirects **Update Now** to the official website URL from the server, blocks back navigation, and caches confirmed mismatches so toggling offline cannot bypass the update.
 
 ### 13. Offline Mode & Automatic Reconnect
@@ -184,7 +184,7 @@ Encrypted media URLs are decrypted client-side using Triple-DES (ECB, key `38346
      --dart-define=AUTH_API_BASE_URL=https://your-api.example.com \
      --dart-define=GOOGLE_WEB_CLIENT_ID=<your-web-client-id>.apps.googleusercontent.com
    ```
-   *(For local Android emulator testing, `AUTH_API_BASE_URL` defaults to `http://10.0.2.2:4000`. For a physical device via `adb reverse tcp:4000 tcp:4000`, pass `--dart-define=AUTH_API_BASE_URL=http://127.0.0.1:4000`.)*
+   *(Defaults to `https://api-music-sonix.onrender.com`. For a local Android emulator backend, pass `--dart-define=AUTH_API_BASE_URL=http://10.0.2.2:4000`; for a physical device via `adb reverse tcp:4000 tcp:4000`, pass `--dart-define=AUTH_API_BASE_URL=http://127.0.0.1:4000`.)*
 
 ### Android Permissions & Services
 
@@ -274,7 +274,7 @@ Key tunable values in `lib/constants.dart`:
 | `defaultTheme` | `dark` | Startup theme mode |
 | `jarvisMaxSpeechDurationSeconds` | `11` | Max voice listening duration |
 | `jarvisRequestTimeoutSeconds` | `10` | Catalog lookup timeout for voice search |
-| `authApiBaseUrl` | `http://10.0.2.2:4000` | Backend URL (`--dart-define=AUTH_API_BASE_URL`) |
+| `authApiBaseUrl` | `https://api-music-sonix.onrender.com` | Backend URL (`--dart-define=AUTH_API_BASE_URL`) |
 | `googleWebClientId` | OAuth Web Client ID | Google Sign-In server client ID (`--dart-define=GOOGLE_WEB_CLIENT_ID`) |
 
 ---
