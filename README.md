@@ -290,6 +290,14 @@ Key tunable values in `lib/constants.dart`:
 
 ---
 
+## Privacy Policy
+
+When you sign in with Google, Sonix receives and stores only the basic account details needed to identify your session and save preferences: your Google ID, name, email address, email verification status, profile picture URL, selected music language (`English` or `Hindi`), and login timestamps. These are stored in the Sonix backend database (MongoDB) and locally on your device alongside playlists, liked songs, and app settings.
+
+Sonix does not sell your personal information or use Google user data for advertising. You can sign out at any time from **Settings → Account → Sign out**, or request deletion of your account data by emailing `yadavshikhar49@gmail.com`.
+
+---
+
 ## Legal & Licenses
 
 - **App disclaimer**: Sonix is an educational demonstration project and is not affiliated with JioSaavn. Users are responsible for complying with local copyright laws.
