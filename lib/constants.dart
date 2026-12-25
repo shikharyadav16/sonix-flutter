@@ -390,6 +390,14 @@ static const List<Color> userNameGradientColors = [
         '957964467813-uro21jmabpecul4posvc81su8vd6gtd6.apps.googleusercontent.com',
   );
 
+  /// Static URL for the Cloudflare Pages `version.js` (or `version.json`) file
+  /// used to enforce major-version updates without hitting the auth server.
+  /// Override with: --dart-define=VERSION_CHECK_URL=https://your-site.pages.dev/version.js
+  static const String versionCheckUrl = String.fromEnvironment(
+    'VERSION_CHECK_URL',
+    defaultValue: '',
+  );
+
 }
 
 /// Text input formatter that enforces both first name (<= 18 chars) and

@@ -82,7 +82,7 @@ Sonix (`v2.0.0+8`, Android ID `com.shikhar.sonix`) is a feature-rich music playe
 
 ### 12. Major-Version Force Update
 
-- **Server-Driven Check**: Calls `GET /api/app/version` on launch, reconnect, and resume to fetch `latestVersion`, `updateUrl`, and `message`.
+- **Static Cloudflare Pages Check**: Fetches a static `version.js` (or `version.json`) file hosted on Cloudflare Pages (`VERSION_CHECK_URL`) on launch, reconnect, and resume to read `latestVersion`, `updateUrl`, and `message` without hitting the auth server.
 - **Major Updates Only**: Triggers only when the server's major version exceeds the installed major version (e.g. `1.1.3 → 2.0.0`, `2.0.0 → 3.0.0`). Minor and patch updates open normally.
 - **Adaptive Fullscreen Gate**: Renders a Light/Dark adaptive `UpdateRequiredScreen` matching the signup layout, redirects **Update Now** to the official website URL from the server, blocks back navigation, and caches confirmed mismatches so toggling offline cannot bypass the update.
 
@@ -124,7 +124,8 @@ Sonix pairs with [`sonix-backend`](https://github.com/shikharyadav16/sonix-backe
 
 - `POST /api/auth/google` — verifies Google ID tokens and issues a session JWT
 - `PATCH /api/auth/preferences` — syncs music language (`English` / `Hindi`)
-- `GET /api/app/version` — serves `latestVersion`, `updateUrl`, and `message` for major-version force updates
+
+App version checks are served separately from a static `version.js` file hosted on Cloudflare Pages (see `version.js` in the repo root).
 
 ### Music Catalog & Media URL Decryption
 
@@ -178,11 +179,12 @@ Encrypted media URLs are decrypted client-side using Triple-DES (ECB, key `38346
    ```bash
    flutter run
    ```
-   To point to a custom backend URL or OAuth Web Client ID:
+   To point to a custom backend URL, OAuth Web Client ID, or static `version.js` URL:
    ```bash
    flutter run \
      --dart-define=AUTH_API_BASE_URL=https://your-api.example.com \
-     --dart-define=GOOGLE_WEB_CLIENT_ID=<your-web-client-id>.apps.googleusercontent.com
+     --dart-define=GOOGLE_WEB_CLIENT_ID=<your-web-client-id>.apps.googleusercontent.com \
+     --dart-define=VERSION_CHECK_URL=https://your-site.pages.dev/version.js
    ```
    *(Defaults to `https://api-music-sonix.onrender.com`. For a local Android emulator backend, pass `--dart-define=AUTH_API_BASE_URL=http://10.0.2.2:4000`; for a physical device via `adb reverse tcp:4000 tcp:4000`, pass `--dart-define=AUTH_API_BASE_URL=http://127.0.0.1:4000`.)*
 
@@ -249,6 +251,7 @@ sonix-app/
 │   ├── request/                 # Bundled Jarvis search-acknowledgement clips
 │   └── incorrect_response/      # Bundled Jarvis fallback response clips
 ├── test/widget_test.dart        # Widget & unit tests
+├── version.js                   # Static version config to upload to Cloudflare Pages
 ├── pubspec.yaml                 # Dependencies, fonts & bundled assets
 └── README.md                    # Documentation
 ```
@@ -276,6 +279,7 @@ Key tunable values in `lib/constants.dart`:
 | `jarvisRequestTimeoutSeconds` | `10` | Catalog lookup timeout for voice search |
 | `authApiBaseUrl` | `https://api-music-sonix.onrender.com` | Backend URL (`--dart-define=AUTH_API_BASE_URL`) |
 | `googleWebClientId` | OAuth Web Client ID | Google Sign-In server client ID (`--dart-define=GOOGLE_WEB_CLIENT_ID`) |
+| `versionCheckUrl` | `''` | Static Cloudflare Pages `version.js` URL (`--dart-define=VERSION_CHECK_URL`) |
 
 ---
 
@@ -290,7 +294,7 @@ Key tunable values in `lib/constants.dart`:
 | Lyrics are not synced | Ensure the device can reach `lrclib.net`. |
 | Jarvis wake word does not trigger | Grant `RECORD_AUDIO`, verify the foreground microphone service is allowed, and adjust sensitivity in Settings. |
 | Google Sign-In fails on release APK | Register your release keystore's SHA-1 fingerprint in Google Cloud Console for `com.shikhar.sonix` and verify `GOOGLE_WEB_CLIENT_ID` matches the backend. |
-| Force update screen does not trigger | Only **major** version bumps (`latestMajor > installedMajor`) trigger force updates; verify `GET /api/app/version` is reachable. |
+| Force update screen does not trigger | Only **major** version bumps (`latestMajor > installedMajor`) trigger force updates; verify `VERSION_CHECK_URL` points to your live `version.js` file on Cloudflare Pages. |
 
 ---
 

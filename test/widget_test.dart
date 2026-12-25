@@ -655,6 +655,28 @@ void main() {
       expect(AppUpdateService.isMajorUpdate('4.0.0', '3.9.9'), isFalse);
       expect(AppUpdateService.normalizeVersion('v3.0.3+7'), '3.0.3');
 
+      final jsParsed = AppUpdateService.parseVersionPayload('''
+// Comment header https://example.com
+window.SONIX_VERSION = {
+  "latestVersion": "3.0.0",
+  "updateUrl": "https://example.pages.dev/download", /* inline note */
+  "message": "Update now!",
+};
+''');
+      expect(jsParsed?['latestVersion'], '3.0.0');
+      expect(jsParsed?['updateUrl'], 'https://example.pages.dev/download');
+      expect(jsParsed?['message'], 'Update now!');
+
+      final esmParsed = AppUpdateService.parseVersionPayload(
+        'export default {"latestVersion":"4.0.0","updateUrl":"https://example.com"};',
+      );
+      expect(esmParsed?['latestVersion'], '4.0.0');
+
+      final jsonParsed = AppUpdateService.parseVersionPayload(
+        '{"latestVersion":"2.0.0","updateUrl":"https://example.com"}',
+      );
+      expect(jsonParsed?['latestVersion'], '2.0.0');
+
       for (final brightness in [Brightness.light, Brightness.dark]) {
         await tester.pumpWidget(
           MaterialApp(

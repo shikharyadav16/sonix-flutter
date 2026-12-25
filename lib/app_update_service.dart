@@ -47,7 +47,7 @@ class AppUpdateService {
   static const String defaultMessage =
       'To continue using Sonix Music, download the latest version from our official website.';
 
-  /// Optional override used in tests to deterministically simulate server
+  /// Optional override used in tests to deterministically simulate remote
   /// version responses (returning mismatch info or `null` for up-to-date).
   @visibleForTesting
   Future<AppUpdateInfo?> Function()? checkOverrideForTesting;
@@ -56,12 +56,135 @@ class AppUpdateService {
   @visibleForTesting
   Future<UpdateCheckResult> Function()? resultOverrideForTesting;
 
-  Uri _versionEndpoint() {
-    final base = AppConstants.authApiBaseUrl.replaceAll(RegExp(r'/+$'), '');
-    return Uri.parse('$base/api/app/version');
+  Uri? _versionEndpoint() {
+    final raw = AppConstants.versionCheckUrl.trim();
+    if (raw.isEmpty) return null;
+    final base = Uri.tryParse(raw);
+    if (base == null ||
+        !base.hasAuthority ||
+        (base.scheme != 'https' && base.scheme != 'http')) {
+      return null;
+    }
+    // Cache-bust static CDN responses so updates take effect immediately.
+    final params = Map<String, String>.from(base.queryParameters);
+    params['t'] = DateTime.now().millisecondsSinceEpoch.toString();
+    return base.replace(queryParameters: params);
   }
 
-  /// Normalizes a version string like `3.0.3+7` or `v3.0.3` to `3.0.3`.
+  /// Parses either raw JSON (`version.json`) or a static JS wrapper file
+  /// (`version.js`, e.g. `window.SONIX_VERSION = { ... };` or `export default { ... };`).
+  @visibleForTesting
+  static Map<String, dynamic>? parseVersionPayload(String rawBody) {
+    final trimmed = rawBody.trim();
+    if (trimmed.isEmpty) return null;
+
+    // 1. Direct JSON fast path.
+    try {
+      final decoded = jsonDecode(trimmed);
+      if (decoded is Map) return Map<String, dynamic>.from(decoded);
+    } catch (_) {}
+
+    // 2. Strip JS comments while preserving strings (e.g. "https://...").
+    final cleaned = _stripJsComments(trimmed);
+    final start = cleaned.indexOf('{');
+    final end = cleaned.lastIndexOf('}');
+    if (start == -1 || end <= start) return null;
+
+    final jsonCandidate = _stripTrailingCommas(cleaned.substring(start, end + 1));
+    try {
+      final decoded = jsonDecode(jsonCandidate);
+      if (decoded is Map) return Map<String, dynamic>.from(decoded);
+    } catch (_) {}
+    return null;
+  }
+
+  static String _stripJsComments(String source) {
+    final out = StringBuffer();
+    var inString = false;
+    var escaped = false;
+    var i = 0;
+    while (i < source.length) {
+      final ch = source[i];
+      if (inString) {
+        out.write(ch);
+        if (escaped) {
+          escaped = false;
+        } else if (ch == r'\') {
+          escaped = true;
+        } else if (ch == '"') {
+          inString = false;
+        }
+        i++;
+        continue;
+      }
+      if (ch == '"') {
+        inString = true;
+        out.write(ch);
+        i++;
+        continue;
+      }
+      if (ch == '/' && i + 1 < source.length) {
+        final next = source[i + 1];
+        if (next == '/') {
+          i += 2;
+          while (i < source.length && source[i] != '\n') {
+            i++;
+          }
+          continue;
+        }
+        if (next == '*') {
+          i += 2;
+          while (i + 1 < source.length &&
+              !(source[i] == '*' && source[i + 1] == '/')) {
+            i++;
+          }
+          i += 2;
+          continue;
+        }
+      }
+      out.write(ch);
+      i++;
+    }
+    return out.toString();
+  }
+
+  static String _stripTrailingCommas(String source) {
+    final out = StringBuffer();
+    var inString = false;
+    var escaped = false;
+    for (var i = 0; i < source.length; i++) {
+      final ch = source[i];
+      if (inString) {
+        out.write(ch);
+        if (escaped) {
+          escaped = false;
+        } else if (ch == r'\') {
+          escaped = true;
+        } else if (ch == '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch == '"') {
+        inString = true;
+        out.write(ch);
+        continue;
+      }
+      if (ch == ',') {
+        var j = i + 1;
+        while (j < source.length && RegExp(r'\s').hasMatch(source[j])) {
+          j++;
+        }
+        if (j < source.length && (source[j] == '}' || source[j] == ']')) {
+          continue;
+        }
+      }
+      out.write(ch);
+    }
+    return out.toString();
+  }
+
+  /// Normalizes a version string like `2.0.0+8` or `v2.0.0` to `2.0.0`.
   @visibleForTesting
   static String normalizeVersion(String raw) {
     var clean = raw.trim();
@@ -75,7 +198,7 @@ class AppUpdateService {
     return clean.trim();
   }
 
-  /// Extracts the numeric major segment from a version string (e.g. `3.0.3` -> `3`).
+  /// Extracts the numeric major segment from a version string (e.g. `2.0.0` -> `2`).
   @visibleForTesting
   static int? parseMajorVersion(String raw) {
     final clean = normalizeVersion(raw);
@@ -128,8 +251,9 @@ class AppUpdateService {
     }
   }
 
-  /// Checks the server for the latest app version and distinguishes between
-  /// `upToDate`, `updateRequired`, and `unreachable`.
+  /// Checks the static Cloudflare Pages `version.js` (or `version.json`) URL
+  /// for the latest app version, distinguishing `upToDate`, `updateRequired`,
+  /// and `unreachable`.
   ///
   /// Confirmed mismatches are cached locally so a transient failure or network
   /// toggle cannot bypass a forced update.
@@ -154,6 +278,12 @@ class AppUpdateService {
           : const UpdateCheckResult.upToDate();
     }
 
+    final endpoint = _versionEndpoint();
+    if (endpoint == null) {
+      // No static VERSION_CHECK_URL configured yet.
+      return const UpdateCheckResult.upToDate();
+    }
+
     try {
       final pkg = await PackageInfo.fromPlatform();
       final installed = normalizeVersion(pkg.version);
@@ -164,7 +294,10 @@ class AppUpdateService {
       http.Response response;
       try {
         response = await httpClient
-            .get(_versionEndpoint())
+            .get(
+              endpoint,
+              headers: const {'Cache-Control': 'no-cache'},
+            )
             .timeout(const Duration(seconds: 6));
       } finally {
         if (shouldClose) httpClient.close();
@@ -172,13 +305,13 @@ class AppUpdateService {
 
       if (response.statusCode != 200) {
         debugPrint(
-          '[update] Server returned HTTP ${response.statusCode} for version check',
+          '[update] Static version check returned HTTP ${response.statusCode}',
         );
         return const UpdateCheckResult.unreachable();
       }
 
-      final decoded = jsonDecode(response.body);
-      if (decoded is! Map) return const UpdateCheckResult.unreachable();
+      final decoded = parseVersionPayload(response.body);
+      if (decoded == null) return const UpdateCheckResult.unreachable();
 
       final latest = normalizeVersion(
         decoded['latestVersion']?.toString() ?? '',
@@ -214,7 +347,7 @@ class AppUpdateService {
       await UserStorage.clearCachedUpdateRequired();
       return const UpdateCheckResult.upToDate();
     } catch (e) {
-      debugPrint('[update] Version check unreachable: $e');
+      debugPrint('[update] Static version check unreachable: $e');
       return const UpdateCheckResult.unreachable();
     }
   }
