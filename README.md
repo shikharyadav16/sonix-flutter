@@ -279,7 +279,7 @@ Key tunable values in `lib/constants.dart`:
 | `jarvisRequestTimeoutSeconds` | `10` | Catalog lookup timeout for voice search |
 | `authApiBaseUrl` | `https://api-music-sonix.onrender.com` | Backend URL (`--dart-define=AUTH_API_BASE_URL`) |
 | `googleWebClientId` | OAuth Web Client ID | Google Sign-In server client ID (`--dart-define=GOOGLE_WEB_CLIENT_ID`) |
-| `versionCheckUrl` | `''` | Static Cloudflare Pages `version.js` URL (`--dart-define=VERSION_CHECK_URL`) |
+| `versionCheckUrl` | `https://version-sonix-app.yadavshikhar49.workers.dev/` | Cloudflare version check URL (`--dart-define=VERSION_CHECK_URL`) |
 
 ---
 
